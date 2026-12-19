@@ -694,6 +694,10 @@ func deleteFileTx(tx *sql.Tx, projectPath, relPath string) error {
 }
 
 func ReplaceSymbolsForFile(db *sql.DB, projectPath, relPath string, symbols []SymbolRecord) error {
+	return ReplaceSymbolsForFiles(db, projectPath, map[string][]SymbolRecord{relPath: symbols})
+}
+
+func ReplaceSymbolsForFiles(db *sql.DB, projectPath string, symbolsByFile map[string][]SymbolRecord) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err
@@ -704,28 +708,44 @@ func ReplaceSymbolsForFile(db *sql.DB, projectPath, relPath string, symbols []Sy
 		}
 	}()
 
-	var fileID int64
-	err = tx.QueryRow(`SELECT id FROM files WHERE root_path=? AND rel_path=?`, projectPath, relPath).Scan(&fileID)
+	fileIDStmt, err := tx.Prepare(`SELECT id FROM files WHERE root_path=? AND rel_path=?`)
 	if err != nil {
 		return err
 	}
-
-	_, err = tx.Exec(`DELETE FROM symbols WHERE root_path=? AND file_id=?`, projectPath, fileID)
+	defer fileIDStmt.Close()
+	deleteStmt, err := tx.Prepare(`DELETE FROM symbols WHERE root_path=? AND file_id=?`)
 	if err != nil {
 		return err
 	}
-
-	for _, s := range symbols {
-		_, err = tx.Exec(`
+	defer deleteStmt.Close()
+	insertStmt, err := tx.Prepare(`
 INSERT INTO symbols(root_path, file_id, name, kind, signature, start_line, end_line, visibility, doc)
 VALUES (?, ?, ?, ?, ?, ?, ?, '', '')
-`, projectPath, fileID, s.Name, s.Kind, s.Signature, s.StartLine, s.EndLine)
-		if err != nil {
+	`)
+	if err != nil {
+		return err
+	}
+	defer insertStmt.Close()
+
+	for relPath, symbols := range symbolsByFile {
+		var fileID int64
+		if err = fileIDStmt.QueryRow(projectPath, relPath).Scan(&fileID); err != nil {
 			return err
+		}
+		if _, err = deleteStmt.Exec(projectPath, fileID); err != nil {
+			return err
+		}
+		for _, symbol := range symbols {
+			if _, err = insertStmt.Exec(projectPath, fileID, symbol.Name, symbol.Kind, symbol.Signature, symbol.StartLine, symbol.EndLine); err != nil {
+				return err
+			}
 		}
 	}
 
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	return nil
 }
 
 func FindDeclarations(db *sql.DB, projectPath, name string, limit int) ([]SymbolRecord, error) {
@@ -804,11 +824,8 @@ func RecomputeRelations(db *sql.DB, projectPath string, calls []CallRecord, chan
 			calls = append(calls, call)
 		}
 	}
-	if _, err := db.Exec(`DELETE FROM relations WHERE root_path=?`, projectPath); err != nil {
-		return err
-	}
-
 	targetByName := map[string][]int64{}
+	callerIDs := map[callerSymbolKey]int64{}
 	rows, err := db.Query(`SELECT id, name FROM symbols WHERE root_path=?`, projectPath)
 	if err != nil {
 		return err
@@ -823,12 +840,37 @@ func RecomputeRelations(db *sql.DB, projectPath string, calls []CallRecord, chan
 		targetByName[name] = append(targetByName[name], id)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows, err = db.Query(`
+SELECT s.id, f.rel_path, s.name, s.start_line
+FROM symbols s JOIN files f ON f.id=s.file_id
+WHERE s.root_path=?`, projectPath)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id int64
+		var key callerSymbolKey
+		if err := rows.Scan(&id, &key.relPath, &key.name, &key.startLine); err != nil {
+			rows.Close()
+			return err
+		}
+		callerIDs[key] = id
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
 
 	files, err := GetIndexedFiles(db, projectPath)
 	if err != nil {
 		return err
 	}
 
+	importModules := make([]string, 0)
 	for _, f := range files {
 		source, err := GetIndexedSource(db, projectPath, f.RelPath)
 		if err != nil {
@@ -839,23 +881,43 @@ func RecomputeRelations(db *sql.DB, projectPath string, calls []CallRecord, chan
 		for s.Scan() {
 			line := s.Text()
 			for _, mod := range importedModules(line) {
-				_, _ = db.Exec(`INSERT INTO relations(root_path, from_symbol_id, to_symbol_id, type) VALUES (?, NULL, NULL, ?)`, projectPath, "imports:"+mod)
+				importModules = append(importModules, "imports:"+mod)
 			}
 		}
 		if f.Language == "rust" {
 			for _, use := range rustUseStatements(sourceText) {
-				_, _ = db.Exec(`INSERT INTO relations(root_path, from_symbol_id, to_symbol_id, type) VALUES (?, NULL, NULL, ?)`, projectPath, "imports:"+use.Module)
+				importModules = append(importModules, "imports:"+use.Module)
 			}
 		}
 		_ = s.Err()
 	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM relations WHERE root_path=?`, projectPath); err != nil {
+		return err
+	}
+	importStmt, err := tx.Prepare(`INSERT INTO relations(root_path, from_symbol_id, to_symbol_id, type) VALUES (?, NULL, NULL, ?)`)
+	if err != nil {
+		return err
+	}
+	defer importStmt.Close()
+	for _, module := range importModules {
+		if _, err := importStmt.Exec(projectPath, module); err != nil {
+			return err
+		}
+	}
+	callStmt, err := tx.Prepare(`INSERT INTO relations(root_path, from_symbol_id, to_symbol_id, type, call_site_line, call_site_column, target_name, snippet, resolution) VALUES (?, ?, ?, 'calls', ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer callStmt.Close()
 	seenCalls := make(map[[3]int64]struct{}, len(calls))
 	for _, call := range calls {
-		var fromID int64
-		if err := db.QueryRow(`
-SELECT s.id FROM symbols s JOIN files f ON f.id=s.file_id
-WHERE s.root_path=? AND f.rel_path=? AND s.name=? AND s.start_line=?
-LIMIT 1`, projectPath, call.RelPath, call.CallerName, call.CallerStartLine).Scan(&fromID); err != nil {
+		fromID, ok := callerIDs[callerSymbolKey{relPath: call.RelPath, name: call.CallerName, startLine: call.CallerStartLine}]
+		if !ok {
 			continue
 		}
 		matches := targetByName[call.CalleeName]
@@ -872,12 +934,18 @@ LIMIT 1`, projectPath, call.RelPath, call.CallerName, call.CallerStartLine).Scan
 			continue
 		}
 		seenCalls[edge] = struct{}{}
-		if _, err := db.Exec(`INSERT INTO relations(root_path, from_symbol_id, to_symbol_id, type, call_site_line, call_site_column, target_name, snippet, resolution) VALUES (?, ?, ?, 'calls', ?, ?, ?, ?, ?)`, projectPath, fromID, targetID, call.CallSiteLine, call.CallSiteColumn, call.CalleeName, call.Snippet, resolution); err != nil {
+		if _, err := callStmt.Exec(projectPath, fromID, targetID, call.CallSiteLine, call.CallSiteColumn, call.CalleeName, call.Snippet, resolution); err != nil {
 			return err
 		}
 	}
 
-	return nil
+	return tx.Commit()
+}
+
+type callerSymbolKey struct {
+	relPath   string
+	name      string
+	startLine int
 }
 
 func getCallRecords(db *sql.DB, projectPath string) ([]CallRecord, error) {

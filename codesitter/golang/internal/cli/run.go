@@ -227,8 +227,8 @@ func runIndex(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 	}
-	for relPath, syms := range scanResult.Symbols {
-		if err := store.ReplaceSymbolsForFile(db, absPath, relPath, syms); err != nil {
+	if len(scanResult.Symbols) > 0 {
+		if err := store.ReplaceSymbolsForFiles(db, absPath, scanResult.Symbols); err != nil {
 			writeErr(stderr, err.Error())
 			return ExitError
 		}
