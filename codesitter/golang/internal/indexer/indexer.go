@@ -2,6 +2,8 @@ package indexer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -76,6 +78,12 @@ func Scan(opts Options) (Result, error) {
 	}
 	allowed := allowedExts(opts.Langs)
 	result := Result{Files: []store.FileRecord{}, Symbols: map[string][]store.SymbolRecord{}}
+	var parser *sitter.Parser
+	defer func() {
+		if parser != nil {
+			parser.Close()
+		}
+	}()
 	process := func(path, rel string, requireLanguage bool) error {
 		ext := strings.ToLower(filepath.Ext(path))
 		lang, ok := extToLanguage(ext)
@@ -93,18 +101,26 @@ func Scan(opts Options) (Result, error) {
 				return nil
 			}
 		}
-		hash, mtime, size, err := store.HashFile(path)
+		source, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
-		record := store.FileRecord{RelPath: rel, Language: lang, ContentHash: hash, MtimeNS: mtime, SizeBytes: size}
+		st, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		digest := sha256.Sum256(source)
+		record := store.FileRecord{RelPath: rel, Language: lang, ContentHash: hex.EncodeToString(digest[:]), MtimeNS: st.ModTime().UnixNano(), SizeBytes: st.Size()}
 		result.Files = append(result.Files, record)
 		result.FilesScanned++
 		previous, hadPrevious := opts.Previous[rel]
-		changed := !hadPrevious || previous.ContentHash != hash || previous.Language != lang
+		changed := !hadPrevious || previous.ContentHash != record.ContentHash || previous.Language != lang
 		if changed {
 			result.ChangedPaths = append(result.ChangedPaths, rel)
-			syms, fileCalls, source, parseErr := extractFile(path, rel, lang)
+			if parser == nil {
+				parser = sitter.NewParser()
+			}
+			syms, fileCalls, parseErr := extractFile(parser, source, rel, lang)
 			if parseErr != nil {
 				return parseErr
 			}
@@ -234,17 +250,11 @@ func LanguageNames(langs []string) []string {
 	return result
 }
 
-func extractFile(path, relPath, lang string) ([]store.SymbolRecord, []store.CallRecord, []byte, error) {
-	src, err := os.ReadFile(path)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	parser := sitter.NewParser()
-	defer parser.Close()
+func extractFile(parser *sitter.Parser, src []byte, relPath, lang string) ([]store.SymbolRecord, []store.CallRecord, error) {
 	parser.SetLanguage(languageFor(lang))
 	tree, err := parser.ParseCtx(context.Background(), nil, src)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	defer tree.Close()
 	symbols := []store.SymbolRecord{}
@@ -279,7 +289,7 @@ func extractFile(path, relPath, lang string) ([]store.SymbolRecord, []store.Call
 		}
 	}
 	walk(tree.RootNode())
-	return symbols, calls, src, nil
+	return symbols, calls, nil
 }
 
 var identifierRE = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
