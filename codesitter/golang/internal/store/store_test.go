@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -265,6 +266,118 @@ func TestFindSyntaxImporters(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRecomputeRelationsWritesImportsAndDeduplicatedCalls(t *testing.T) {
+	root := t.TempDir()
+	db, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	seedRelationFixture(t, db, root)
+	calls := []CallRecord{
+		{RelPath: "main.ts", CallerName: "run", CallerStartLine: 2, CalleeName: "target", CallSiteLine: 3, CallSiteColumn: 3, Snippet: "target()"},
+		{RelPath: "main.ts", CallerName: "run", CallerStartLine: 2, CalleeName: "target", CallSiteLine: 3, CallSiteColumn: 3, Snippet: "target()"},
+		{RelPath: "main.ts", CallerName: "run", CallerStartLine: 2, CalleeName: "target", CallSiteLine: 4, CallSiteColumn: 4, Snippet: "target()"},
+	}
+	if err := RecomputeRelations(db, root, calls, []string{"main.ts"}); err != nil {
+		t.Fatal(err)
+	}
+	var callCount, importCount, resolvedCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM relations WHERE root_path=? AND type='calls'`, root).Scan(&callCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM relations WHERE root_path=? AND type LIKE 'imports:%'`, root).Scan(&importCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM relations WHERE root_path=? AND type='calls' AND resolution='heuristic_name_match'`, root).Scan(&resolvedCount); err != nil {
+		t.Fatal(err)
+	}
+	if callCount != 2 || importCount != 1 || resolvedCount != 2 {
+		t.Fatalf("unexpected recomputed relations: calls=%d imports=%d resolved=%d", callCount, importCount, resolvedCount)
+	}
+}
+
+func TestReplaceSymbolsForFilesReplacesExistingFileSymbols(t *testing.T) {
+	root := t.TempDir()
+	db, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := SyncFiles(db, root, []FileRecord{{RelPath: "a.ts", Language: "typescript", ContentHash: "hash", Snapshot: []byte("source")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReplaceSymbolsForFiles(db, root, map[string][]SymbolRecord{
+		"a.ts": {{Name: "before", Kind: "function", StartLine: 1, EndLine: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReplaceSymbolsForFiles(db, root, map[string][]SymbolRecord{
+		"a.ts": {{Name: "after", Kind: "function", StartLine: 1, EndLine: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := FindDeclarations(db, root, "before", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := FindDeclarations(db, root, "after", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before) != 0 || len(after) != 1 {
+		t.Fatalf("expected only replacement symbol, before=%#v after=%#v", before, after)
+	}
+}
+
+func BenchmarkRecomputeRelationsWithManyCalls(b *testing.B) {
+	root := b.TempDir()
+	db, err := Open(root)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	calls := seedRelationFixture(b, db, root)
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if err := RecomputeRelations(db, root, calls, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func seedRelationFixture(t testing.TB, db *sql.DB, root string) []CallRecord {
+	t.Helper()
+	const callCount = 23288
+	result, err := db.Exec(`INSERT INTO files(root_path, rel_path, language, content_hash, mtime_ns, size_bytes, indexed_at, source_text) VALUES (?, 'main.ts', 'typescript', '', 0, 0, '', ?)`, root, `import value from "pkg";
+function run() {
+  target();
+}
+function target() {}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileID, err := result.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, symbol := range []struct {
+		name, kind string
+		line       int
+	}{{name: "run", kind: "function", line: 2}, {name: "target", kind: "function", line: 5}} {
+		if _, err := db.Exec(`INSERT INTO symbols(root_path, file_id, name, kind, start_line, end_line) VALUES (?, ?, ?, ?, ?, ?)`, root, fileID, symbol.name, symbol.kind, symbol.line, symbol.line); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := make([]CallRecord, callCount)
+	for i := range calls {
+		calls[i] = CallRecord{RelPath: "main.ts", CallerName: "run", CallerStartLine: 2, CalleeName: "target", CallSiteLine: i + 3, CallSiteColumn: 2, Snippet: "target()"}
+	}
+	return calls
 }
 
 func TestGetSummaryNotIndexed(t *testing.T) {
