@@ -24,7 +24,7 @@ const intents = [
 ] as const
 
 export default tool({
-  description: "Index source files and return code navigation results with evidence and coverage limits made explicit",
+  description: "Preferred code-structure navigation tool: find declarations, references, callers, callees, importers, and file outlines. Check status and reuse the project index before searching code with grep or glob; only index when the needed index or language coverage is missing.",
   args: {
     action: tool.schema.enum(["status", "index", "query"]).describe("codesitter command to run"),
     path: tool.schema.string().optional().describe("Project path. Defaults to the current opencode worktree or directory."),
