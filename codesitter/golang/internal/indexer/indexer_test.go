@@ -1,13 +1,54 @@
 package indexer
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/derekhawker/codesitter/internal/store"
 )
+
+func BenchmarkScan(b *testing.B) {
+	root := b.TempDir()
+	const fileCount = 500
+	previous := make(map[string]store.FileRecord, fileCount)
+	for i := 0; i < fileCount; i++ {
+		rel := fmt.Sprintf("src/file-%04d.ts", i)
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			b.Fatal(err)
+		}
+		source := fmt.Sprintf("export function example%d(value: string) { return value.trim() }\n", i)
+		if err := os.WriteFile(path, []byte(source), 0o644); err != nil {
+			b.Fatal(err)
+		}
+		hash, mtime, size, err := store.HashFile(path)
+		if err != nil {
+			b.Fatal(err)
+		}
+		previous[rel] = store.FileRecord{RelPath: rel, Language: "typescript", ContentHash: hash, MtimeNS: mtime, SizeBytes: size}
+	}
+	for _, benchmark := range []struct {
+		name     string
+		previous map[string]store.FileRecord
+	}{
+		{name: "unchanged", previous: previous},
+		{name: "changed"},
+	} {
+		b.Run(benchmark.name, func(b *testing.B) {
+			b.ResetTimer()
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := Scan(Options{RootPath: root, Langs: []string{"ts"}, Previous: benchmark.previous}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 func TestScanSkipsDependencyAndGeneratedDirectories(t *testing.T) {
 	root := t.TempDir()
@@ -101,6 +142,35 @@ func TestScanSkipsParsingUnchangedFiles(t *testing.T) {
 	}
 	if result.FilesScanned != 1 || len(result.ChangedPaths) != 0 || len(result.Symbols) != 0 {
 		t.Fatalf("unchanged scan should retain coverage without reparsing, got %#v", result)
+	}
+}
+
+func TestScanDetectsSameSizeContentChangesWithPreservedModificationTime(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "changed.ts")
+	if err := os.WriteFile(path, []byte("export function before() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hash, mtime, size, err := store.HashFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("export function after_() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Unix(0, mtime)
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := Scan(Options{RootPath: root, Langs: []string{"ts"}, Previous: map[string]store.FileRecord{
+		"changed.ts": {RelPath: "changed.ts", Language: "typescript", ContentHash: hash, MtimeNS: mtime, SizeBytes: size},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.ChangedPaths) != 1 || len(result.Symbols["changed.ts"]) != 1 || result.Symbols["changed.ts"][0].Name != "after_" {
+		t.Fatalf("same-size content change should be detected and reparsed, got %#v", result)
 	}
 }
 

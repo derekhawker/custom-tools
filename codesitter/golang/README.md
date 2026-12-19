@@ -32,6 +32,17 @@ go build ./cmd/codesitter
 
 ## Commands
 
+### Keep an existing index current
+
+Check `status` before indexing. A usable index can be reused across queries and
+sessions; do not run a full reconciliation just to refresh the index when the
+relevant changed and deleted paths are known. Use targeted updates for those
+paths. A targeted update does not check any unreported paths, so use a full
+reconciliation when changes are unknown, the index is missing or unusable, or
+the selected language scope must change. Status uses filesystem metadata and
+can miss same-size edits whose modification time was preserved; use full
+reconciliation when that limitation matters.
+
 Index a project:
 
 ```bash
@@ -81,7 +92,8 @@ Run queries:
 - If index is blocked, rerun with `--force`.
 - If you get `LOCKED`, wait for the current run or remove stale `.codesitter/index.lock`.
 - If query returns `NOT_INDEXED`, run `index --force` first.
-- If `status` shows stale, deleted, or new files, run a full reconciliation with `index --force`.
+- If changed/deleted paths are known, update just those paths with `index --force --file ... --deleted ...`.
+- If `status` reports freshness drift but the paths are unknown, or the index is missing/unusable, run full reconciliation with `index --force`.
 
 ## Notes
 
