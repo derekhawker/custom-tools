@@ -380,6 +380,53 @@ function target() {}
 	return calls
 }
 
+func TestGetSummaryReportsMissingSourceLanguages(t *testing.T) {
+	root := t.TempDir()
+	for name, source := range map[string]string{
+		"app.ts":    "export function app() {}\n",
+		"helper.js": "export function helper() {}\n",
+		"main.go":   "package main\n",
+	} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(source), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	detected, err := DetectSourceLanguages(root)
+	if err != nil {
+		t.Fatalf("detect source languages: %v", err)
+	}
+	if detected["typescript"] != 1 || detected["javascript"] != 1 || detected["go"] != 1 {
+		t.Fatalf("unexpected detected languages: %#v", detected)
+	}
+
+	db, err := Open(root)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+	var records []FileRecord
+	for _, file := range []struct{ relPath, language string }{{"app.ts", "typescript"}, {"helper.js", "javascript"}} {
+		hash, mtime, size, err := HashFile(filepath.Join(root, file.relPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, FileRecord{RelPath: file.relPath, Language: file.language, ContentHash: hash, MtimeNS: mtime, SizeBytes: size})
+	}
+	if _, err := SyncFiles(db, root, records); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordIndex(db, root, []string{"javascript", "typescript"}, []string{"javascript", "typescript"}, "full", IndexStats{}); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := GetSummary(db, root)
+	if err != nil {
+		t.Fatalf("get summary: %v", err)
+	}
+	if len(summary.MissingLanguages) != 1 || summary.MissingLanguages[0] != "go" {
+		t.Fatalf("expected missing languages [go], got %#v", summary.MissingLanguages)
+	}
+}
+
 func TestGetSummaryNotIndexed(t *testing.T) {
 	root := t.TempDir()
 	db, err := Open(root)

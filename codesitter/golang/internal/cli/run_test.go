@@ -532,12 +532,76 @@ func TestQueryNotIndexed(t *testing.T) {
 
 func TestInvalidIntent(t *testing.T) {
 	root := t.TempDir()
+	intents := []string{"find_declarations", "find_references", "find_callers", "find_callees", "get_file_outline", "find_importers"}
+	examples := []string{
+		"codesitter query find_declarations --path . --symbol Widget --json",
+		"codesitter query find_references --path . --symbol Widget --json",
+		"codesitter query find_callers --path . --symbol helper --json",
+		"codesitter query find_callees --path . --symbol Widget --json",
+		"codesitter query get_file_outline --path . --file src/widget.ts --json",
+		"codesitter query find_importers --path . --module ./utils --json",
+	}
+	for _, intent := range []string{"bad_intent", "--symbol"} {
+		var out bytes.Buffer
+		var errOut bytes.Buffer
+		code := Run([]string{"query", intent, "--path", root}, &out, &errOut)
+		if code != ExitInvalidInput {
+			t.Fatalf("expected code %d for %q, got %d", ExitInvalidInput, intent, code)
+		}
+		text := errOut.String()
+		if !strings.Contains(text, "invalid intent") {
+			t.Fatalf("expected invalid intent message, got %q", text)
+		}
+		for _, valid := range intents {
+			if !strings.Contains(text, valid) {
+				t.Errorf("invalid intent output missing valid intent %q: %q", valid, text)
+			}
+		}
+		for _, example := range examples {
+			if !strings.Contains(text, example) {
+				t.Errorf("invalid intent output missing example %q: %q", example, text)
+			}
+		}
+	}
+}
 
-	var out bytes.Buffer
-	var errOut bytes.Buffer
-	code := Run([]string{"query", "bad_intent", "--path", root}, &out, &errOut)
-	if code != ExitInvalidInput {
-		t.Fatalf("expected code %d, got %d", ExitInvalidInput, code)
+func TestQueryHelpSucceedsAndListsIntentsAndExamples(t *testing.T) {
+	intents := []string{"find_declarations", "find_references", "find_callers", "find_callees", "get_file_outline", "find_importers"}
+	examples := []string{
+		"codesitter query find_declarations --path . --symbol Widget --json",
+		"codesitter query find_references --path . --symbol Widget --json",
+		"codesitter query find_callers --path . --symbol helper --json",
+		"codesitter query find_callees --path . --symbol Widget --json",
+		"codesitter query get_file_outline --path . --file src/widget.ts --json",
+		"codesitter query find_importers --path . --module ./utils --json",
+	}
+	for _, args := range [][]string{{"query", "--help"}, {"query", "-h"}, {"query", "find_declarations", "--help"}} {
+		var out, errOut bytes.Buffer
+		if code := Run(args, &out, &errOut); code != ExitOK {
+			t.Fatalf("query help %v expected code %d, got %d; stderr=%s", args, ExitOK, code, errOut.String())
+		}
+		text := out.String()
+		for _, intent := range intents {
+			if !strings.Contains(text, intent) {
+				t.Errorf("query help %v missing intent %q: %q", args, intent, text)
+			}
+		}
+		for _, example := range examples {
+			if !strings.Contains(text, example) {
+				t.Errorf("query help %v missing example %q: %q", args, example, text)
+			}
+		}
+		if !strings.Contains(text, "operand flags follow the intent") {
+			t.Errorf("query help %v should clarify intent/flag placement: %q", args, text)
+		}
+	}
+
+	var out, errOut bytes.Buffer
+	if code := Run([]string{"--help"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("top-level help expected code %d, got %d", ExitOK, code)
+	}
+	if !strings.Contains(out.String(), "query intents:") || !strings.Contains(out.String(), "query --help") {
+		t.Fatalf("top-level help should point to query intents and helper: %q", out.String())
 	}
 }
 
@@ -762,6 +826,142 @@ func TestStatusFreshnessDetectsStaleFile(t *testing.T) {
 	}
 	if resp.Freshness == nil || resp.Freshness.StaleFiles < 1 {
 		t.Fatalf("expected stale file detection")
+	}
+}
+
+func TestStatusReportsMissingLanguagesAndActionableRecovery(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"app.ts":    "export function Widget() {}\n",
+		"helper.js": "export function helper() {}\n",
+		"main.go":   "package main\n\nfunc Run() {}\n\nfunc main() {\n\tRun()\n}\n",
+	}
+	for name, source := range files {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(source), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, errOut bytes.Buffer
+	if code := Run([]string{"index", "--path", root, "--force", "--lang", "js,ts", "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("index got %d; stderr=%s", code, errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := Run([]string{"status", "--path", root, "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("status got %d; stderr=%s", code, errOut.String())
+	}
+	var status model.StatusResponse
+	if err := json.Unmarshal(out.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if !status.Indexed || status.Index == nil {
+		t.Fatalf("expected indexed status, got %#v", status)
+	}
+	if status.Index.Usable || status.CoverageComplete {
+		t.Fatalf("index missing Go source must not be presented as complete/usable: %#v", status)
+	}
+	if len(status.MissingLanguages) != 1 || status.MissingLanguages[0] != "go" {
+		t.Fatalf("expected missing languages [go], got %#v", status.MissingLanguages)
+	}
+	for _, expected := range []string{"codesitter index --path ", "--force", "--lang ", "go", "javascript", "typescript"} {
+		if !strings.Contains(status.RecoveryCommand, expected) {
+			t.Fatalf("recovery command %q missing %q", status.RecoveryCommand, expected)
+		}
+	}
+	if !strings.Contains(status.Message, "go") || !strings.Contains(status.Message, status.RecoveryCommand) {
+		t.Fatalf("status message should name missing language and recovery command: %q", status.Message)
+	}
+	if !strings.Contains(status.Index.Coverage, "incomplete") || !strings.Contains(status.Index.Coverage, "go") {
+		t.Fatalf("coverage should report incomplete Go coverage: %q", status.Index.Coverage)
+	}
+	if status.Freshness == nil || !status.Freshness.NeedsReindex {
+		t.Fatalf("status should recommend reindex when coverage is incomplete: %#v", status.Freshness)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := Run([]string{"status", "--path", root}, &out, &errOut); code != ExitOK {
+		t.Fatalf("plain status got %d; stderr=%s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "Missing languages: go") || !strings.Contains(out.String(), "Recovery: "+status.RecoveryCommand) {
+		t.Fatalf("plain status should show missing languages and recovery command: %q", out.String())
+	}
+
+	args := strings.Fields(status.RecoveryCommand)
+	if len(args) < 2 || args[0] != "codesitter" {
+		t.Fatalf("unexpected recovery command: %q", status.RecoveryCommand)
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := Run(args[1:], &out, &errOut); code != ExitOK {
+		t.Fatalf("recovery command %q got %d; stderr=%s", status.RecoveryCommand, code, errOut.String())
+	}
+
+	query := func(intent string) model.QueryResponse {
+		t.Helper()
+		out.Reset()
+		errOut.Reset()
+		if code := Run([]string{"query", intent, "--path", root, "--symbol", "Run", "--json"}, &out, &errOut); code != ExitOK {
+			t.Fatalf("query %s got %d; stderr=%s", intent, code, errOut.String())
+		}
+		var response model.QueryResponse
+		if err := json.Unmarshal(out.Bytes(), &response); err != nil {
+			t.Fatalf("decode %s response: %v", intent, err)
+		}
+		return response
+	}
+	declarations := query("find_declarations")
+	if len(declarations.Results) != 1 || declarations.Results[0].File != "main.go" || declarations.Results[0].Language != "go" {
+		t.Fatalf("expected Go declaration after recovery, got %#v", declarations.Results)
+	}
+	references := query("find_references")
+	if len(references.Results) < 2 {
+		t.Fatalf("expected Go references after recovery, got %#v", references.Results)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := Run([]string{"status", "--path", root, "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("status after recovery got %d; stderr=%s", code, errOut.String())
+	}
+	var recovered model.StatusResponse
+	if err := json.Unmarshal(out.Bytes(), &recovered); err != nil {
+		t.Fatal(err)
+	}
+	if !recovered.CoverageComplete || len(recovered.MissingLanguages) != 0 || recovered.RecoveryCommand != "" || recovered.Index == nil || !recovered.Index.Usable {
+		t.Fatalf("expected complete usable status after recovery, got %#v", recovered)
+	}
+}
+
+func TestStatusWithoutIndexReportsMissingLanguagesAndRecovery(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n\nfunc Run() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := Run([]string{"status", "--path", root, "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("status got %d; stderr=%s", code, errOut.String())
+	}
+	var status model.StatusResponse
+	if err := json.Unmarshal(out.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Indexed || status.CoverageComplete {
+		t.Fatalf("missing index should not report complete coverage: %#v", status)
+	}
+	if len(status.MissingLanguages) != 1 || status.MissingLanguages[0] != "go" {
+		t.Fatalf("expected missing [go] without an index, got %#v", status.MissingLanguages)
+	}
+	if !strings.Contains(status.RecoveryCommand, "--force --lang go") || !strings.Contains(status.Message, status.RecoveryCommand) {
+		t.Fatalf("expected actionable Go recovery command, got command=%q message=%q", status.RecoveryCommand, status.Message)
+	}
+
+	args := strings.Fields(status.RecoveryCommand)
+	out.Reset()
+	errOut.Reset()
+	if code := Run(args[1:], &out, &errOut); code != ExitOK {
+		t.Fatalf("recovery command got %d; stderr=%s", code, errOut.String())
 	}
 }
 

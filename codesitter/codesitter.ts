@@ -24,7 +24,7 @@ const intents = [
 ] as const
 
 export default tool({
-  description: "Preferred code-structure navigation tool: find declarations, references, callers, callees, importers, and file outlines. Check status and reuse the project index before searching code with grep or glob; only index when the needed index or language coverage is missing.",
+  description: "Preferred code-structure navigation tool: use CodeSitter for declarations, references, callers/callees, importers, and file outlines. Check status first and reuse the project index; only index when the index is missing or status reports missing languages/incomplete coverage. Use grep instead for literal text, UI labels, colors, CSS/style tokens, docs/configuration, external dependency source, git history, and command-output filtering.",
   args: {
     action: tool.schema.enum(["status", "index", "query"]).describe("codesitter command to run"),
     path: tool.schema.string().optional().describe("Project path. Defaults to the current opencode worktree or directory."),
@@ -32,10 +32,10 @@ export default tool({
     lang: tool.schema.string().optional().describe("Comma-separated languages to index, for example: js,ts,tsx,go,java,rust,css,scss,sass"),
     files: tool.schema.string().array().optional().describe("Changed file paths relative to the project root. Omit to run full reconciliation."),
     deletedFiles: tool.schema.string().array().optional().describe("Deleted file paths relative to the project root for a targeted update."),
-    intent: tool.schema.enum(intents).optional().describe("Query intent. Required for query action."),
-    symbol: tool.schema.string().optional().describe("Symbol name for symbol-based query intents"),
-    file: tool.schema.string().optional().describe("Relative file path for get_file_outline"),
-    module: tool.schema.string().optional().describe("Module specifier for find_importers"),
+    intent: tool.schema.enum(intents).optional().describe("Query intent (first query argument). Valid intents: find_declarations, find_references, find_callers, find_callees, get_file_outline, find_importers. Required for query action."),
+    symbol: tool.schema.string().optional().describe("Flag --symbol <name> placed after the intent; used by find_declarations, find_references, find_callers, and find_callees."),
+    file: tool.schema.string().optional().describe("Flag --file <path> placed after the intent; used by get_file_outline."),
+    module: tool.schema.string().optional().describe("Flag --module <name> placed after the intent; used by find_importers."),
     limit: tool.schema.number().int().min(1).max(200).optional().describe("Maximum query results (default 20, maximum 200)"),
   },
   async execute(args, context) {

@@ -136,6 +136,7 @@ type Summary struct {
 	StaleFiles             int
 	DeletedFiles           int
 	NewFiles               int
+	MissingLanguages       []string
 }
 
 func DBPath(projectPath string) string {
@@ -412,10 +413,21 @@ func GetSummary(db *sql.DB, projectPath string) (Summary, error) {
 			s.StaleFiles++
 		}
 	}
-	s.NewFiles, err = countUnindexedSourceFiles(projectPath, indexed, s.LanguageScope)
+	scan, err := scanSourceFiles(projectPath, indexed, s.LanguageScope)
 	if err != nil {
 		return s, err
 	}
+	s.NewFiles = scan.NewFiles
+	indexedLanguages := make(map[string]struct{}, len(s.LanguageSet))
+	for _, language := range s.LanguageSet {
+		indexedLanguages[language] = struct{}{}
+	}
+	for language := range scan.DetectedLanguages {
+		if _, ok := indexedLanguages[language]; !ok {
+			s.MissingLanguages = append(s.MissingLanguages, language)
+		}
+	}
+	sort.Strings(s.MissingLanguages)
 	return s, nil
 }
 
@@ -466,12 +478,17 @@ WHERE root_path = ?
 	return s, nil
 }
 
-func countUnindexedSourceFiles(root string, indexed map[string]struct{}, languages []string) (int, error) {
+type sourceScan struct {
+	NewFiles          int
+	DetectedLanguages map[string]int
+}
+
+func scanSourceFiles(root string, indexed map[string]struct{}, languages []string) (sourceScan, error) {
 	selected := make(map[string]struct{}, len(languages))
 	for _, language := range languages {
 		selected[language] = struct{}{}
 	}
-	newFiles := 0
+	out := sourceScan{DetectedLanguages: map[string]int{}}
 	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -482,10 +499,14 @@ func countUnindexedSourceFiles(root string, indexed map[string]struct{}, languag
 			}
 			return nil
 		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
 		language, ok := sourceLanguage(filepath.Ext(path))
 		if !ok {
 			return nil
 		}
+		out.DetectedLanguages[language]++
 		if _, selectedLanguage := selected[language]; !selectedLanguage {
 			return nil
 		}
@@ -494,11 +515,20 @@ func countUnindexedSourceFiles(root string, indexed map[string]struct{}, languag
 			return err
 		}
 		if _, exists := indexed[filepath.ToSlash(relPath)]; !exists {
-			newFiles++
+			out.NewFiles++
 		}
 		return nil
 	})
-	return newFiles, err
+	return out, err
+}
+
+// DetectSourceLanguages returns supported on-disk source languages and their file counts.
+func DetectSourceLanguages(root string) (map[string]int, error) {
+	scan, err := scanSourceFiles(root, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	return scan.DetectedLanguages, nil
 }
 
 func sourceLanguage(ext string) (string, bool) {

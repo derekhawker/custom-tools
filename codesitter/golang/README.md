@@ -30,6 +30,13 @@
 go build ./cmd/codesitter
 ```
 
+## Tool boundary
+
+Use CodeSitter for declarations, references, callers/callees, importers, and file
+outlines. Use grep for literal text, UI labels, colors, CSS/style tokens,
+docs/configuration, external dependency source, git history, and command-output
+filtering.
+
 ## Commands
 
 ### Keep an existing index current
@@ -67,9 +74,22 @@ Check index status:
 ./codesitter status --path ~/programs/javascript/homepage --json
 ```
 
+`status` scans supported source files on disk (including worktrees) and compares
+them with the index. When supported languages are missing from the index, it
+reports `coverage_complete: false`, `missing_languages`, an incomplete
+`coverage` description, and a concrete `recovery_command` such as
+`codesitter index --path . --force --lang go,javascript,typescript`. A
+language-incomplete index is not reported as usable; run the recovery command
+to restore full coverage.
+
 Run queries:
 
+The intent is the first argument after `query`; operand flags (`--symbol`,
+`--file`, `--module`) follow the intent. `--help` shows the valid intents and
+examples.
+
 ```bash
+./codesitter query --help
 ./codesitter query find_declarations --path ~/programs/javascript/homepage --symbol renderPage --limit 20 --json
 ./codesitter query find_references --path ~/programs/javascript/homepage --symbol renderPage --json
 ./codesitter query find_callers --path ~/programs/javascript/homepage --symbol helper --json
@@ -94,6 +114,8 @@ Run queries:
 - If query returns `NOT_INDEXED`, run `index --force` first.
 - If changed/deleted paths are known, update just those paths with `index --force --file ... --deleted ...`.
 - If `status` reports freshness drift but the paths are unknown, or the index is missing/unusable, run full reconciliation with `index --force`.
+- If `status` reports missing languages or incomplete coverage, run its `recovery_command` (for example `index --path . --force --lang go,javascript,typescript`) so existing indexed languages are preserved while the missing languages are added.
+- `query --help` lists the six valid intents (`find_declarations`, `find_references`, `find_callers`, `find_callees`, `get_file_outline`, `find_importers`); `--symbol`, `--file`, and `--module` are flags that follow the intent, not intents.
 
 ## Notes
 

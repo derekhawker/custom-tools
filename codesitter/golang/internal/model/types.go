@@ -37,9 +37,12 @@ type IndexStats struct {
 
 type StatusResponse struct {
 	Envelope
-	Indexed   bool       `json:"indexed"`
-	Index     *IndexMeta `json:"index,omitempty"`
-	Freshness *Freshness `json:"freshness,omitempty"`
+	Indexed          bool       `json:"indexed"`
+	Index            *IndexMeta `json:"index,omitempty"`
+	Freshness        *Freshness `json:"freshness,omitempty"`
+	CoverageComplete bool       `json:"coverage_complete"`
+	MissingLanguages []string   `json:"missing_languages,omitempty"`
+	RecoveryCommand  string     `json:"recovery_command,omitempty"`
 }
 
 type IndexMeta struct {

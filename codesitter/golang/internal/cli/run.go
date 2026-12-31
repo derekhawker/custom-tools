@@ -2,11 +2,13 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -34,6 +36,9 @@ func Run(args []string, stdout, stderr io.Writer) int {
 
 	cmd := args[0]
 	switch cmd {
+	case "help", "--help", "-h":
+		printUsage(stdout)
+		return ExitOK
 	case "index":
 		return runIndex(args[1:], stdout, stderr)
 	case "status":
@@ -60,6 +65,9 @@ func runIndex(args []string, stdout, stderr io.Writer) int {
 	fs.Var(&deletedPaths, "deleted", "deleted file path relative to project root; repeat for multiple files")
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitOK
+		}
 		return ExitInvalidInput
 	}
 	langs := parseLangs(*langFlag)
@@ -290,6 +298,9 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 	jsonFlag := fs.Bool("json", false, "output as JSON")
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitOK
+		}
 		return ExitInvalidInput
 	}
 	if *pathFlag == "" {
@@ -316,9 +327,19 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 
 	summary, err := store.GetSummary(db, absPath)
 	if err == store.ErrNotIndexed {
+		detected, detectErr := store.DetectSourceLanguages(absPath)
+		if detectErr != nil {
+			writeErr(stderr, detectErr.Error())
+			return ExitError
+		}
+		missing := sortedLanguageNames(detected)
+		recovery := buildRecoveryCommand(absPath, missing)
 		resp := model.StatusResponse{
-			Envelope: model.Envelope{OK: true, Command: "status", Path: absPath, Message: "No index found yet. Run index --force."},
-			Indexed:  false,
+			Envelope:         model.Envelope{OK: true, Command: "status", Path: absPath, Message: "No index found yet. Run: " + recovery},
+			Indexed:          false,
+			CoverageComplete: false,
+			MissingLanguages: missing,
+			RecoveryCommand:  recovery,
 		}
 		return writeAndExit(stdout, stderr, *jsonFlag, resp, ExitOK)
 	}
@@ -327,12 +348,28 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		return ExitError
 	}
 
-	usable := summary.FileCount > 0 && summary.Version == store.CurrentIndexVersion
+	missing := summary.MissingLanguages
+	usable := summary.FileCount > 0 && summary.Version == store.CurrentIndexVersion && len(missing) == 0
+	coverageComplete := len(missing) == 0
+	recovery := ""
+	if len(missing) > 0 {
+		needed := unionLanguages(summary.LanguageScope, summary.LanguageSet, missing)
+		recovery = buildRecoveryCommand(absPath, needed)
+	}
+	coverage := "all supported files in selected languages, excluding standard dependency/cache/generated directories"
+	if len(missing) > 0 {
+		coverage = "incomplete: supported source files on disk are not indexed for: " + strings.Join(missing, ", ")
+	}
 	message := "Index exists and covers indexed files."
-	if summary.FileCount == 0 {
-		message = "Index exists but has no supported files; run a full reconciliation after selecting a supported language."
-	} else if summary.Version != store.CurrentIndexVersion {
+	if summary.Version != store.CurrentIndexVersion {
 		message = "Index requires a full reconciliation before its results are trustworthy."
+	} else if summary.FileCount == 0 {
+		message = "Index exists but has no supported files; run a full reconciliation after selecting a supported language."
+	} else if len(missing) > 0 {
+		message = fmt.Sprintf("Index coverage is incomplete; supported source files on disk are not indexed for: %s. Run: %s", strings.Join(missing, ", "), recovery)
+	}
+	if len(missing) > 0 && !(summary.Version == store.CurrentIndexVersion && summary.FileCount > 0) {
+		message = strings.TrimSuffix(message, ".") + fmt.Sprintf(". Missing languages: %s. Run: %s", strings.Join(missing, ", "), recovery)
 	}
 	resp := model.StatusResponse{
 		Envelope: model.Envelope{
@@ -354,7 +391,7 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 			SymbolCount:            summary.SymbolCount,
 			RelationCount:          summary.RelationCount,
 			Usable:                 usable,
-			Coverage:               "all supported files in selected languages, excluding standard dependency/cache/generated directories",
+			Coverage:               coverage,
 		},
 		Freshness: &model.Freshness{
 			StaleFiles: summary.StaleFiles, DeletedFiles: summary.DeletedFiles, NewFiles: summary.NewFiles,
@@ -362,9 +399,57 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 			CheckMethod:  "filesystem metadata and supported-file path scan",
 			Limitations:  []string{"same-size content changes with preserved modification time may not be detected until full reconciliation"},
 		},
+		CoverageComplete: coverageComplete,
+		MissingLanguages: missing,
+		RecoveryCommand:  recovery,
 	}
 
 	return writeAndExit(stdout, stderr, *jsonFlag, resp, ExitOK)
+}
+
+func sortedLanguageNames(counts map[string]int) []string {
+	names := make([]string, 0, len(counts))
+	for language := range counts {
+		names = append(names, language)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func unionLanguages(groups ...[]string) []string {
+	seen := map[string]struct{}{}
+	for _, group := range groups {
+		for _, language := range group {
+			if language != "" {
+				seen[language] = struct{}{}
+			}
+		}
+	}
+	names := make([]string, 0, len(seen))
+	for language := range seen {
+		names = append(names, language)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func buildRecoveryCommand(projectPath string, languages []string) string {
+	command := "codesitter index --path " + shellQuote(filepath.ToSlash(projectPath)) + " --force"
+	names := unionLanguages(languages)
+	if len(names) > 0 {
+		command += " --lang " + strings.Join(names, ",")
+	}
+	return command
+}
+
+func shellQuote(value string) string {
+	if value == "" {
+		return "''"
+	}
+	if !strings.ContainsAny(value, " \t\n'\"\\$`") {
+		return value
+	}
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
 func formatTime(value time.Time) string {
@@ -378,16 +463,23 @@ func runQuery(args []string, stdout, stderr io.Writer) int {
 	startedAt := time.Now()
 	if len(args) == 0 {
 		writeErr(stderr, "query requires an intent")
+		printQueryUsage(stderr)
 		return ExitInvalidInput
+	}
+	if args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+		printQueryUsage(stdout)
+		return ExitOK
 	}
 
 	intent := args[0]
 	if !validIntent(intent) {
-		writeErr(stderr, "invalid intent")
+		fmt.Fprintf(stderr, "invalid intent %q\n\n", intent)
+		printQueryUsage(stderr)
 		return ExitInvalidInput
 	}
 	fs := flag.NewFlagSet("query", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 
 	pathFlag := fs.String("path", "", "project path")
 	jsonFlag := fs.Bool("json", false, "output as JSON")
@@ -397,6 +489,10 @@ func runQuery(args []string, stdout, stderr io.Writer) int {
 	moduleFlag := fs.String("module", "", "module name")
 
 	if err := fs.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printQueryUsage(stdout)
+			return ExitOK
+		}
 		return ExitInvalidInput
 	}
 	if *limitFlag <= 0 || *limitFlag > maxQueryLimit {
@@ -740,6 +836,16 @@ func writeOutput(w io.Writer, asJSON bool, v any) error {
 				}
 			}
 		}
+		if len(t.MissingLanguages) > 0 {
+			if _, err := fmt.Fprintf(w, "Missing languages: %s\n", strings.Join(t.MissingLanguages, ", ")); err != nil {
+				return err
+			}
+		}
+		if t.RecoveryCommand != "" {
+			if _, err := fmt.Fprintf(w, "Recovery: %s\n", t.RecoveryCommand); err != nil {
+				return err
+			}
+		}
 		if t.Freshness != nil {
 			_, err := fmt.Fprintf(w, "Freshness check (%s): %d changed, %d deleted, %d new; needs reindex: %t\n", t.Freshness.CheckMethod, t.Freshness.StaleFiles, t.Freshness.DeletedFiles, t.Freshness.NewFiles, t.Freshness.NeedsReindex)
 			if err != nil {
@@ -808,4 +914,32 @@ func writeErr(w io.Writer, msg string) {
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "codesitter <command> [flags]")
 	fmt.Fprintln(w, "commands: index, status, query")
+	fmt.Fprintln(w, "query intents: find_declarations, find_references, find_callers, find_callees, get_file_outline, find_importers")
+	fmt.Fprintln(w, `Run "codesitter query --help" for query usage and examples.`)
+}
+
+func printQueryUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage:")
+	fmt.Fprintln(w, "  codesitter query <intent> --path <dir> [flags]")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Intents (the intent is the first argument; operand flags follow the intent):")
+	fmt.Fprintln(w, "  find_declarations  --symbol <name>   Find declarations of a symbol")
+	fmt.Fprintln(w, "  find_references    --symbol <name>   Find references to a symbol")
+	fmt.Fprintln(w, "  find_callers       --symbol <name>   Find callers of a symbol")
+	fmt.Fprintln(w, "  find_callees       --symbol <name>   Find callees of a symbol")
+	fmt.Fprintln(w, "  get_file_outline   --file <path>     List symbols in a file")
+	fmt.Fprintln(w, "  find_importers     --module <name>   Find files importing a module")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Flags:")
+	fmt.Fprintln(w, "  --path <dir>   Project path (required)")
+	fmt.Fprintln(w, "  --limit <n>    Max results (default 20, maximum 200)")
+	fmt.Fprintln(w, "  --json         Output as JSON")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Examples:")
+	fmt.Fprintln(w, "  codesitter query find_declarations --path . --symbol Widget --json")
+	fmt.Fprintln(w, "  codesitter query find_references --path . --symbol Widget --json")
+	fmt.Fprintln(w, "  codesitter query find_callers --path . --symbol helper --json")
+	fmt.Fprintln(w, "  codesitter query find_callees --path . --symbol Widget --json")
+	fmt.Fprintln(w, "  codesitter query get_file_outline --path . --file src/widget.ts --json")
+	fmt.Fprintln(w, "  codesitter query find_importers --path . --module ./utils --json")
 }
