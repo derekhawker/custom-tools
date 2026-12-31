@@ -78,6 +78,7 @@ type QueryResponse struct {
 
 type QueryResult struct {
 	SymbolID       string `json:"symbol_id"`
+	Query          string `json:"query,omitempty"`
 	Name           string `json:"name"`
 	Kind           string `json:"kind"`
 	File           string `json:"file"`
@@ -96,10 +97,17 @@ type QueryResult struct {
 }
 
 type QueryMeta struct {
-	Limit        int      `json:"limit"`
-	Returned     int      `json:"returned"`
-	IndexVersion string   `json:"index_version"`
-	DurationMS   int64    `json:"duration_ms"`
-	HasMore      bool     `json:"has_more"`
-	Warnings     []string `json:"warnings,omitempty"`
+	Limit        int          `json:"limit"`
+	Returned     int          `json:"returned"`
+	IndexVersion string       `json:"index_version"`
+	DurationMS   int64        `json:"duration_ms"`
+	HasMore      bool         `json:"has_more"`
+	Queries      []QueryGroup `json:"queries,omitempty"`
+	Warnings     []string     `json:"warnings,omitempty"`
+}
+
+type QueryGroup struct {
+	Query    string `json:"query"`
+	Returned int    `json:"returned"`
+	HasMore  bool   `json:"has_more"`
 }

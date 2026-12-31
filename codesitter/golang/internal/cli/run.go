@@ -483,10 +483,11 @@ func runQuery(args []string, stdout, stderr io.Writer) int {
 
 	pathFlag := fs.String("path", "", "project path")
 	jsonFlag := fs.Bool("json", false, "output as JSON")
-	limitFlag := fs.Int("limit", defaultQueryLimit, "max results (1-200)")
-	symbolFlag := fs.String("symbol", "", "symbol name")
-	fileFlag := fs.String("file", "", "file path")
-	moduleFlag := fs.String("module", "", "module name")
+	limitFlag := fs.Int("limit", defaultQueryLimit, "max results per query (1-200)")
+	var symbolFlags, fileFlags, moduleFlags stringListFlag
+	fs.Var(&symbolFlags, "symbol", "symbol name; repeat for multiple queries")
+	fs.Var(&fileFlags, "file", "file path; repeat for multiple queries")
+	fs.Var(&moduleFlags, "module", "module name; repeat for multiple queries")
 
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -499,24 +500,31 @@ func runQuery(args []string, stdout, stderr io.Writer) int {
 		writeErr(stderr, "query --limit must be between 1 and 200")
 		return ExitInvalidInput
 	}
+	var operands []string
+	var queryErr error
 	switch intent {
 	case "find_declarations", "find_references", "find_callers", "find_callees":
-		if strings.TrimSpace(*symbolFlag) == "" {
+		operands, queryErr = cleanQueryOperands(symbolFlags)
+		if queryErr != nil || len(operands) == 0 {
 			writeErr(stderr, intent+" requires --symbol")
 			return ExitInvalidInput
 		}
 	case "get_file_outline":
-		if strings.TrimSpace(*fileFlag) == "" {
+		operands, queryErr = cleanQueryOperands(fileFlags)
+		if queryErr != nil || len(operands) == 0 {
 			writeErr(stderr, "get_file_outline requires --file")
 			return ExitInvalidInput
 		}
-		if err := validateRelativePaths([]string{*fileFlag}); err != nil {
+		if err := validateRelativePaths(operands); err != nil {
 			writeErr(stderr, err.Error())
 			return ExitInvalidInput
 		}
-		*fileFlag = filepath.ToSlash(filepath.Clean(filepath.FromSlash(*fileFlag)))
+		for i, operand := range operands {
+			operands[i] = filepath.ToSlash(filepath.Clean(filepath.FromSlash(operand)))
+		}
 	case "find_importers":
-		if strings.TrimSpace(*moduleFlag) == "" {
+		operands, queryErr = cleanQueryOperands(moduleFlags)
+		if queryErr != nil || len(operands) == 0 {
 			writeErr(stderr, "find_importers requires --module")
 			return ExitInvalidInput
 		}
@@ -578,59 +586,75 @@ func runQuery(args []string, stdout, stderr io.Writer) int {
 	queryLimit := *limitFlag + 1
 
 	results := []model.QueryResult{}
+	groups := make([]model.QueryGroup, 0, len(operands))
+	hasMore := false
 	relation := "declares"
-	if intent == "find_declarations" {
-		decls, qErr := store.FindDeclarations(db, absPath, *symbolFlag, queryLimit)
-		if qErr != nil {
-			writeErr(stderr, qErr.Error())
-			return ExitError
-		}
-		results = toQueryResults(decls)
+	switch intent {
+	case "find_declarations", "get_file_outline":
 		relation = "declares"
-	} else if intent == "find_references" {
-		refs, qErr := store.FindReferences(db, absPath, *symbolFlag, queryLimit)
-		if qErr != nil {
-			writeErr(stderr, qErr.Error())
-			return ExitError
-		}
-		results = toQueryResults(refs)
+	case "find_references":
 		relation = "references"
-	} else if intent == "find_callers" {
-		callers, qErr := store.FindCallers(db, absPath, *symbolFlag, queryLimit)
-		if qErr != nil {
-			writeErr(stderr, qErr.Error())
-			return ExitError
-		}
-		results = toCallQueryResults(callers, true)
+	case "find_callers", "find_callees":
 		relation = "calls"
-	} else if intent == "find_callees" {
-		callees, qErr := store.FindCallees(db, absPath, *symbolFlag, queryLimit)
-		if qErr != nil {
-			writeErr(stderr, qErr.Error())
-			return ExitError
-		}
-		results = toCallQueryResults(callees, false)
-		relation = "calls"
-	} else if intent == "get_file_outline" {
-		outline, qErr := store.FileOutline(db, absPath, filepath.ToSlash(*fileFlag), queryLimit)
-		if qErr != nil {
-			writeErr(stderr, qErr.Error())
-			return ExitError
-		}
-		results = toQueryResults(outline)
-		relation = "declares"
-	} else if intent == "find_importers" {
-		importers, qErr := store.FindImporters(db, absPath, *moduleFlag, queryLimit)
-		if qErr != nil {
-			writeErr(stderr, qErr.Error())
-			return ExitError
-		}
-		results = toQueryResults(importers)
+	case "find_importers":
 		relation = "imports"
 	}
-	hasMore := len(results) > *limitFlag
-	if hasMore {
-		results = results[:*limitFlag]
+	for _, operand := range operands {
+		var batch []model.QueryResult
+		switch intent {
+		case "find_declarations":
+			decls, qErr := store.FindDeclarations(db, absPath, operand, queryLimit)
+			if qErr != nil {
+				writeErr(stderr, qErr.Error())
+				return ExitError
+			}
+			batch = toQueryResults(decls)
+		case "find_references":
+			refs, qErr := store.FindReferences(db, absPath, operand, queryLimit)
+			if qErr != nil {
+				writeErr(stderr, qErr.Error())
+				return ExitError
+			}
+			batch = toQueryResults(refs)
+		case "find_callers":
+			callers, qErr := store.FindCallers(db, absPath, operand, queryLimit)
+			if qErr != nil {
+				writeErr(stderr, qErr.Error())
+				return ExitError
+			}
+			batch = toCallQueryResults(callers, true)
+		case "find_callees":
+			callees, qErr := store.FindCallees(db, absPath, operand, queryLimit)
+			if qErr != nil {
+				writeErr(stderr, qErr.Error())
+				return ExitError
+			}
+			batch = toCallQueryResults(callees, false)
+		case "get_file_outline":
+			outline, qErr := store.FileOutline(db, absPath, operand, queryLimit)
+			if qErr != nil {
+				writeErr(stderr, qErr.Error())
+				return ExitError
+			}
+			batch = toQueryResults(outline)
+		case "find_importers":
+			importers, qErr := store.FindImporters(db, absPath, operand, queryLimit)
+			if qErr != nil {
+				writeErr(stderr, qErr.Error())
+				return ExitError
+			}
+			batch = toQueryResults(importers)
+		}
+		operandHasMore := len(batch) > *limitFlag
+		if operandHasMore {
+			batch = batch[:*limitFlag]
+			hasMore = true
+		}
+		for i := range batch {
+			batch[i].Query = operand
+		}
+		results = append(results, batch...)
+		groups = append(groups, model.QueryGroup{Query: operand, Returned: len(batch), HasMore: operandHasMore})
 	}
 	setRelation(results, relation)
 	warnings := []string{}
@@ -661,11 +685,29 @@ func runQuery(args []string, stdout, stderr io.Writer) int {
 			IndexVersion: summary.Version,
 			DurationMS:   time.Since(startedAt).Milliseconds(),
 			HasMore:      hasMore,
+			Queries:      groups,
 			Warnings:     warnings,
 		},
 	}
 
 	return writeAndExit(stdout, stderr, *jsonFlag, resp, ExitOK)
+}
+
+func cleanQueryOperands(values []string) ([]string, error) {
+	out := make([]string, 0, len(values))
+	seen := map[string]struct{}{}
+	for _, value := range values {
+		operand := strings.TrimSpace(value)
+		if operand == "" {
+			return nil, fmt.Errorf("query operand must not be empty")
+		}
+		if _, duplicate := seen[operand]; duplicate {
+			continue
+		}
+		seen[operand] = struct{}{}
+		out = append(out, operand)
+	}
+	return out, nil
 }
 
 func parseLangs(raw string) []string {
@@ -858,7 +900,11 @@ func writeOutput(w io.Writer, asJSON bool, v any) error {
 			}
 		}
 	case model.QueryResponse:
-		if _, err := fmt.Fprintf(w, "%s: %d result(s)\n", t.Intent, len(t.Results)); err != nil {
+		if len(t.Meta.Queries) > 1 {
+			if _, err := fmt.Fprintf(w, "%s: %d result(s) across %d queries\n", t.Intent, len(t.Results), len(t.Meta.Queries)); err != nil {
+				return err
+			}
+		} else if _, err := fmt.Fprintf(w, "%s: %d result(s)\n", t.Intent, len(t.Results)); err != nil {
 			return err
 		}
 		for _, warning := range t.Meta.Warnings {
@@ -866,7 +912,15 @@ func writeOutput(w io.Writer, asJSON bool, v any) error {
 				return err
 			}
 		}
+		lastQuery := ""
+		multiQuery := len(t.Meta.Queries) > 1
 		for _, result := range t.Results {
+			if multiQuery && result.Query != lastQuery {
+				if _, err := fmt.Fprintf(w, "Query: %s\n", result.Query); err != nil {
+					return err
+				}
+				lastQuery = result.Query
+			}
 			line := result.StartLine
 			if result.CallSiteLine > 0 {
 				line = result.CallSiteLine
@@ -900,6 +954,15 @@ func writeOutput(w io.Writer, asJSON bool, v any) error {
 				return err
 			}
 		}
+		if multiQuery {
+			for _, group := range t.Meta.Queries {
+				if group.HasMore {
+					if _, err := fmt.Fprintf(w, "Query %q has more results; increase --limit or add another query.\n", group.Query); err != nil {
+						return err
+					}
+				}
+			}
+		}
 	default:
 		_, err := fmt.Fprintln(w, "ok")
 		return err
@@ -930,13 +993,17 @@ func printQueryUsage(w io.Writer) {
 	fmt.Fprintln(w, "  get_file_outline   --file <path>     List symbols in a file")
 	fmt.Fprintln(w, "  find_importers     --module <name>   Find files importing a module")
 	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Operand flags are repeatable; each occurrence adds one query to the same command.")
+	fmt.Fprintln(w, "JSON results carry a query field and meta.queries lists per-query completeness.")
+	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Flags:")
 	fmt.Fprintln(w, "  --path <dir>   Project path (required)")
-	fmt.Fprintln(w, "  --limit <n>    Max results (default 20, maximum 200)")
+	fmt.Fprintln(w, "  --limit <n>    Max results per query (default 20, maximum 200)")
 	fmt.Fprintln(w, "  --json         Output as JSON")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Examples:")
 	fmt.Fprintln(w, "  codesitter query find_declarations --path . --symbol Widget --json")
+	fmt.Fprintln(w, "  codesitter query find_declarations --path . --symbol Widget --symbol helper --json")
 	fmt.Fprintln(w, "  codesitter query find_references --path . --symbol Widget --json")
 	fmt.Fprintln(w, "  codesitter query find_callers --path . --symbol helper --json")
 	fmt.Fprintln(w, "  codesitter query find_callees --path . --symbol Widget --json")

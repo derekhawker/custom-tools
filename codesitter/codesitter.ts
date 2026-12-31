@@ -30,13 +30,15 @@ export default tool({
     path: tool.schema.string().optional().describe("Project path. Defaults to the current opencode worktree or directory."),
     force: tool.schema.boolean().optional().describe("Allow indexing to run. Required by codesitter for index action."),
     lang: tool.schema.string().optional().describe("Comma-separated languages to index, for example: js,ts,tsx,go,java,rust,css,scss,sass"),
-    files: tool.schema.string().array().optional().describe("Changed file paths relative to the project root. Omit to run full reconciliation."),
+    files: tool.schema.string().array().optional().describe("Changed file paths for the index action, or additional outline files for get_file_outline. Relative to the project root."),
     deletedFiles: tool.schema.string().array().optional().describe("Deleted file paths relative to the project root for a targeted update."),
     intent: tool.schema.enum(intents).optional().describe("Query intent (first query argument). Valid intents: find_declarations, find_references, find_callers, find_callees, get_file_outline, find_importers. Required for query action."),
     symbol: tool.schema.string().optional().describe("Flag --symbol <name> placed after the intent; used by find_declarations, find_references, find_callers, and find_callees."),
+    symbols: tool.schema.string().array().optional().describe("Additional --symbol operands for one batched query command. Use instead of, or alongside, symbol."),
     file: tool.schema.string().optional().describe("Flag --file <path> placed after the intent; used by get_file_outline."),
     module: tool.schema.string().optional().describe("Flag --module <name> placed after the intent; used by find_importers."),
-    limit: tool.schema.number().int().min(1).max(200).optional().describe("Maximum query results (default 20, maximum 200)"),
+    modules: tool.schema.string().array().optional().describe("Additional --module operands for one batched find_importers command."),
+    limit: tool.schema.number().int().min(1).max(200).optional().describe("Maximum results per query (default 20, maximum 200)"),
   },
   async execute(args, context) {
     const projectPath = args.path || context.worktree || context.directory
@@ -59,8 +61,13 @@ export default tool({
 
     if (args.action === "query") {
       if (args.symbol) command.push("--symbol", args.symbol)
+      for (const symbol of args.symbols ?? []) command.push("--symbol", symbol)
       if (args.file) command.push("--file", args.file)
+      if (args.intent === "get_file_outline") {
+        for (const file of args.files ?? []) command.push("--file", file)
+      }
       if (args.module) command.push("--module", args.module)
+      for (const module of args.modules ?? []) command.push("--module", module)
       if (args.limit) command.push("--limit", String(args.limit))
     }
 

@@ -66,6 +66,13 @@ After a full reconciliation, provide changed and deleted file paths for a target
 ./codesitter index --path ~/programs/javascript/homepage --force --file src/pages/home.ts --deleted src/pages/old-home.ts --json
 ```
 
+When the OpenCode `codesitter-index-freshness` plugin is installed, successful
+`edit`, `write`, and `apply_patch` tool calls automatically run this targeted
+update for supported source files in projects that already have an index.
+`apply_patch` deletions are sent with `--deleted`. Index failures are non-fatal
+and never fail the edit. This keeps the index fresh during multi-round work; use
+the explicit command for other tools or standalone CLI edits.
+
 Targeted updates require a usable existing index and only establish that the reported paths were updated. Queries read the indexed source snapshot; filesystem edits appear in query results only after reindexing. `status` reports the last full reconciliation and targeted update separately. Its freshness check detects file metadata changes, deletions, and newly added files in indexed languages; same-size edits with preserved modification times may not be detected until full reconciliation. Source snapshots increase the SQLite index size and remain local under `.codesitter/index.db`.
 
 Check index status:
@@ -86,12 +93,16 @@ Run queries:
 
 The intent is the first argument after `query`; operand flags (`--symbol`,
 `--file`, `--module`) follow the intent. `--help` shows the valid intents and
-examples.
+examples. Repeat the operand flag to batch multiple queries into one command:
+results include a `query` field and `meta.queries` reports per-operand counts
+and `has_more`; `--limit` applies to each operand.
 
 ```bash
 ./codesitter query --help
 ./codesitter query find_declarations --path ~/programs/javascript/homepage --symbol renderPage --limit 20 --json
+./codesitter query find_declarations --path ~/programs/javascript/homepage --symbol renderPage --symbol loadData --json
 ./codesitter query find_references --path ~/programs/javascript/homepage --symbol renderPage --json
+./codesitter query find_references --path ~/programs/javascript/homepage --symbol renderPage --symbol loadData --json
 ./codesitter query find_callers --path ~/programs/javascript/homepage --symbol helper --json
 ./codesitter query find_callees --path ~/programs/javascript/homepage --symbol renderPage --json
 ./codesitter query get_file_outline --path ~/programs/javascript/homepage --file src/pages/home.ts --json

@@ -188,6 +188,79 @@ func TestQueryReportsHasMoreAndPlainOutputShowsResults(t *testing.T) {
 	}
 }
 
+func TestQuerySupportsRepeatedOperandsInOneCommand(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.ts"), []byte("import { util } from './util'\nexport function alpha() { util() }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "b.ts"), []byte("import { util } from './util'\nexport function beta() { util() }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := Run([]string{"index", "--path", root, "--force", "--lang", "ts", "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("index got %d; stderr=%s", code, errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := Run([]string{"query", "find_declarations", "--path", root, "--symbol", "alpha", "--symbol", "beta", "--symbol", "alpha", "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("batch declarations got %d; stderr=%s", code, errOut.String())
+	}
+	var response model.QueryResponse
+	if err := json.Unmarshal(out.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Meta.Queries) != 2 || response.Meta.Queries[0].Query != "alpha" || response.Meta.Queries[1].Query != "beta" {
+		t.Fatalf("expected two deduplicated query groups, got %#v", response.Meta.Queries)
+	}
+	byQuery := map[string][]string{}
+	for _, result := range response.Results {
+		byQuery[result.Query] = append(byQuery[result.Query], result.Name)
+	}
+	if len(byQuery["alpha"]) != 1 || byQuery["alpha"][0] != "alpha" || len(byQuery["beta"]) != 1 || byQuery["beta"][0] != "beta" {
+		t.Fatalf("expected results tagged by query operand, got %#v", response.Results)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := Run([]string{"query", "find_references", "--path", root, "--symbol", "util", "--symbol", "missing", "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("batch references got %d; stderr=%s", code, errOut.String())
+	}
+	var references model.QueryResponse
+	if err := json.Unmarshal(out.Bytes(), &references); err != nil {
+		t.Fatal(err)
+	}
+	if len(references.Meta.Queries) != 2 || references.Meta.Queries[0].Returned == 0 || references.Meta.Queries[1].Returned != 0 {
+		t.Fatalf("expected per-query completeness metadata, got %#v", references.Meta.Queries)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := Run([]string{"query", "get_file_outline", "--path", root, "--file", "a.ts", "--file", "b.ts", "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("batch outlines got %d; stderr=%s", code, errOut.String())
+	}
+	var outlines model.QueryResponse
+	if err := json.Unmarshal(out.Bytes(), &outlines); err != nil {
+		t.Fatal(err)
+	}
+	if len(outlines.Meta.Queries) != 2 || len(outlines.Results) < 2 {
+		t.Fatalf("expected outlines for both files, got %#v", outlines)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := Run([]string{"query", "find_importers", "--path", root, "--module", "./util", "--module", "./missing", "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("batch importers got %d; stderr=%s", code, errOut.String())
+	}
+	var importers model.QueryResponse
+	if err := json.Unmarshal(out.Bytes(), &importers); err != nil {
+		t.Fatal(err)
+	}
+	if len(importers.Meta.Queries) != 2 || importers.Meta.Queries[0].Returned != 2 || importers.Meta.Queries[1].Returned != 0 {
+		t.Fatalf("expected per-module importer groups, got %#v", importers.Meta.Queries)
+	}
+}
+
 func TestCallQueriesReturnEnclosingFunctionsOnly(t *testing.T) {
 	root := t.TempDir()
 	source := `function target() {}
