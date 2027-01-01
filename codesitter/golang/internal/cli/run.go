@@ -26,6 +26,7 @@ const (
 	ExitNotIndexed    = 5
 	defaultQueryLimit = 20
 	maxQueryLimit     = 200
+	maxQueryContext   = 20
 )
 
 func Run(args []string, stdout, stderr io.Writer) int {
@@ -484,10 +485,13 @@ func runQuery(args []string, stdout, stderr io.Writer) int {
 	pathFlag := fs.String("path", "", "project path")
 	jsonFlag := fs.Bool("json", false, "output as JSON")
 	limitFlag := fs.Int("limit", defaultQueryLimit, "max results per query (1-200)")
-	var symbolFlags, fileFlags, moduleFlags stringListFlag
+	contextFlag := fs.Int("context", 0, "lines of source context around each result (0-20)")
+	excludeTestsFlag := fs.Bool("exclude-tests", false, "exclude test files from results")
+	var symbolFlags, fileFlags, moduleFlags, globFlags stringListFlag
 	fs.Var(&symbolFlags, "symbol", "symbol name; repeat for multiple queries")
 	fs.Var(&fileFlags, "file", "file path; repeat for multiple queries")
 	fs.Var(&moduleFlags, "module", "module name; repeat for multiple queries")
+	fs.Var(&globFlags, "glob", "filter result files by glob; repeatable; prefix ! excludes")
 
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -500,6 +504,16 @@ func runQuery(args []string, stdout, stderr io.Writer) int {
 		writeErr(stderr, "query --limit must be between 1 and 200")
 		return ExitInvalidInput
 	}
+	if *contextFlag < 0 || *contextFlag > maxQueryContext {
+		writeErr(stderr, "query --context must be between 0 and 20")
+		return ExitInvalidInput
+	}
+	filter, err := newPathFilter(*excludeTestsFlag, globFlags)
+	if err != nil {
+		writeErr(stderr, err.Error())
+		return ExitInvalidInput
+	}
+	queryOptions := store.QueryOptions{AllowFile: filter.allows}
 	var operands []string
 	var queryErr error
 	switch intent {
@@ -603,42 +617,42 @@ func runQuery(args []string, stdout, stderr io.Writer) int {
 		var batch []model.QueryResult
 		switch intent {
 		case "find_declarations":
-			decls, qErr := store.FindDeclarations(db, absPath, operand, queryLimit)
+			decls, qErr := store.FindDeclarations(db, absPath, operand, queryLimit, queryOptions)
 			if qErr != nil {
 				writeErr(stderr, qErr.Error())
 				return ExitError
 			}
 			batch = toQueryResults(decls)
 		case "find_references":
-			refs, qErr := store.FindReferences(db, absPath, operand, queryLimit)
+			refs, qErr := store.FindReferences(db, absPath, operand, queryLimit, queryOptions)
 			if qErr != nil {
 				writeErr(stderr, qErr.Error())
 				return ExitError
 			}
 			batch = toQueryResults(refs)
 		case "find_callers":
-			callers, qErr := store.FindCallers(db, absPath, operand, queryLimit)
+			callers, qErr := store.FindCallers(db, absPath, operand, queryLimit, queryOptions)
 			if qErr != nil {
 				writeErr(stderr, qErr.Error())
 				return ExitError
 			}
 			batch = toCallQueryResults(callers, true)
 		case "find_callees":
-			callees, qErr := store.FindCallees(db, absPath, operand, queryLimit)
+			callees, qErr := store.FindCallees(db, absPath, operand, queryLimit, queryOptions)
 			if qErr != nil {
 				writeErr(stderr, qErr.Error())
 				return ExitError
 			}
 			batch = toCallQueryResults(callees, false)
 		case "get_file_outline":
-			outline, qErr := store.FileOutline(db, absPath, operand, queryLimit)
+			outline, qErr := store.FileOutline(db, absPath, operand, queryLimit, queryOptions)
 			if qErr != nil {
 				writeErr(stderr, qErr.Error())
 				return ExitError
 			}
 			batch = toQueryResults(outline)
 		case "find_importers":
-			importers, qErr := store.FindImporters(db, absPath, operand, queryLimit)
+			importers, qErr := store.FindImporters(db, absPath, operand, queryLimit, queryOptions)
 			if qErr != nil {
 				writeErr(stderr, qErr.Error())
 				return ExitError
@@ -657,13 +671,19 @@ func runQuery(args []string, stdout, stderr io.Writer) int {
 		groups = append(groups, model.QueryGroup{Query: operand, Returned: len(batch), HasMore: operandHasMore})
 	}
 	setRelation(results, relation)
+	if *contextFlag > 0 {
+		if err := attachContext(db, absPath, results, *contextFlag); err != nil {
+			writeErr(stderr, err.Error())
+			return ExitError
+		}
+	}
 	warnings := []string{}
 	if summary.LastTargetedUpdate.After(summary.LastFullReconciliation) {
 		warnings = append(warnings, "Only caller-reported paths were updated since the last full reconciliation; other changes were not checked.")
 	}
 	switch intent {
 	case "find_references":
-		warnings = append(warnings, "Reference matches are based on line text and may include comments/strings or miss syntax-spanning matches.")
+		warnings = append(warnings, "Reference matches are based on line text; comments and declaration lines are skipped, but strings may match and syntax-spanning references may be missed.")
 	case "find_importers":
 		warnings = append(warnings, "Importer matches are heuristic text matches; imports are not resolved structurally.")
 	case "find_callers", "find_callees":
@@ -900,52 +920,44 @@ func writeOutput(w io.Writer, asJSON bool, v any) error {
 			}
 		}
 	case model.QueryResponse:
-		if len(t.Meta.Queries) > 1 {
-			if _, err := fmt.Fprintf(w, "%s: %d result(s) across %d queries\n", t.Intent, len(t.Results), len(t.Meta.Queries)); err != nil {
-				return err
+		if !t.OK {
+			if t.Message != "" {
+				if _, err := fmt.Fprintln(w, t.Message); err != nil {
+					return err
+				}
 			}
-		} else if _, err := fmt.Fprintf(w, "%s: %d result(s)\n", t.Intent, len(t.Results)); err != nil {
-			return err
+			return nil
 		}
-		for _, warning := range t.Meta.Warnings {
-			if _, err := fmt.Fprintf(w, "Warning: %s\n", warning); err != nil {
-				return err
-			}
-		}
-		lastQuery := ""
-		multiQuery := len(t.Meta.Queries) > 1
+		byQuery := map[string][]model.QueryResult{}
 		for _, result := range t.Results {
-			if multiQuery && result.Query != lastQuery {
-				if _, err := fmt.Fprintf(w, "Query: %s\n", result.Query); err != nil {
-					return err
-				}
-				lastQuery = result.Query
+			byQuery[result.Query] = append(byQuery[result.Query], result)
+		}
+		groups := t.Meta.Queries
+		if len(groups) == 0 {
+			groups = []model.QueryGroup{{Query: "", Returned: len(t.Results), HasMore: t.Meta.HasMore}}
+		}
+		for _, group := range groups {
+			groupResults := byQuery[group.Query]
+			header := t.Intent
+			if group.Query != "" {
+				header += " " + group.Query
 			}
-			line := result.StartLine
-			if result.CallSiteLine > 0 {
-				line = result.CallSiteLine
-			}
-			if _, err := fmt.Fprintf(w, "%s:%d: %s (%s)\n", result.File, line, result.Name, result.Kind); err != nil {
+			if _, err := fmt.Fprintf(w, "%s: %s%s\n", header, resultCount(len(groupResults)), resultKindsSuffix(groupResults)); err != nil {
 				return err
 			}
-			if result.Caller != "" || result.Callee != "" {
-				if _, err := fmt.Fprintf(w, "  %s → %s [%s]\n", result.Caller, result.Callee, result.Resolution); err != nil {
+			for _, result := range groupResults {
+				for _, contextLine := range result.ContextBefore {
+					if _, err := fmt.Fprintf(w, "%s-%d- %s\n", result.File, contextLine.Line, contextLine.Text); err != nil {
+						return err
+					}
+				}
+				if _, err := fmt.Fprintf(w, "%s:%d: %s\n", result.File, queryResultLine(result), resultText(result)); err != nil {
 					return err
 				}
-			}
-			if result.Signature != "" {
-				if _, err := fmt.Fprintf(w, "  %s\n", result.Signature); err != nil {
-					return err
-				}
-			}
-			if result.Snippet != "" {
-				if _, err := fmt.Fprintf(w, "  %s\n", result.Snippet); err != nil {
-					return err
-				}
-			}
-			if result.Evidence != "" {
-				if _, err := fmt.Fprintf(w, "  Evidence: %s\n", result.Evidence); err != nil {
-					return err
+				for _, contextLine := range result.ContextAfter {
+					if _, err := fmt.Fprintf(w, "%s-%d- %s\n", result.File, contextLine.Line, contextLine.Text); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -954,8 +966,8 @@ func writeOutput(w io.Writer, asJSON bool, v any) error {
 				return err
 			}
 		}
-		if multiQuery {
-			for _, group := range t.Meta.Queries {
+		if len(groups) > 1 {
+			for _, group := range groups {
 				if group.HasMore {
 					if _, err := fmt.Fprintf(w, "Query %q has more results; increase --limit or add another query.\n", group.Query); err != nil {
 						return err
@@ -963,11 +975,55 @@ func writeOutput(w io.Writer, asJSON bool, v any) error {
 				}
 			}
 		}
+		for _, warning := range t.Meta.Warnings {
+			if _, err := fmt.Fprintf(w, "Warning: %s\n", warning); err != nil {
+				return err
+			}
+		}
 	default:
 		_, err := fmt.Fprintln(w, "ok")
 		return err
 	}
 	return nil
+}
+
+func resultCount(count int) string {
+	if count == 1 {
+		return "1 result"
+	}
+	return fmt.Sprintf("%d results", count)
+}
+
+func resultKindsSuffix(results []model.QueryResult) string {
+	kinds := map[string]struct{}{}
+	for _, result := range results {
+		if result.Kind != "" {
+			kinds[result.Kind] = struct{}{}
+		}
+	}
+	if len(kinds) == 0 {
+		return ""
+	}
+	list := make([]string, 0, len(kinds))
+	for kind := range kinds {
+		list = append(list, kind)
+	}
+	sort.Strings(list)
+	return " (" + strings.Join(list, ", ") + ")"
+}
+
+func resultText(result model.QueryResult) string {
+	text := result.Snippet
+	if text == "" {
+		text = result.Signature
+	}
+	if text == "" {
+		text = result.Name
+	}
+	if (result.Caller != "" || result.Callee != "") && result.Resolution != "" && result.Resolution != "heuristic_name_match" {
+		text += " [" + result.Resolution + "]"
+	}
+	return text
 }
 
 func writeErr(w io.Writer, msg string) {
@@ -997,16 +1053,21 @@ func printQueryUsage(w io.Writer) {
 	fmt.Fprintln(w, "JSON results carry a query field and meta.queries lists per-query completeness.")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Flags:")
-	fmt.Fprintln(w, "  --path <dir>   Project path (required)")
-	fmt.Fprintln(w, "  --limit <n>    Max results per query (default 20, maximum 200)")
-	fmt.Fprintln(w, "  --json         Output as JSON")
+	fmt.Fprintln(w, "  --path <dir>       Project path (required)")
+	fmt.Fprintln(w, "  --limit <n>        Max results per query (default 20, maximum 200)")
+	fmt.Fprintln(w, "  --context <n>      Lines of source context around results (0-20, default 0)")
+	fmt.Fprintln(w, "  --exclude-tests    Exclude test files such as *_test.go, *.test.*, *.spec.*, tests/")
+	fmt.Fprintln(w, "  --glob <pattern>   Filter result files; repeatable; leading ! excludes; matches basename or relative path")
+	fmt.Fprintln(w, "  --json             Output as JSON instead of compact file:line:snippet text")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Examples:")
+	fmt.Fprintln(w, "  codesitter query find_declarations --path . --symbol Widget")
+	fmt.Fprintln(w, "  codesitter query find_declarations --path . --symbol Widget --symbol helper")
+	fmt.Fprintln(w, "  codesitter query find_references --path . --symbol Widget --context 2")
+	fmt.Fprintln(w, "  codesitter query find_references --path . --symbol Widget --exclude-tests")
+	fmt.Fprintln(w, "  codesitter query find_callers --path . --symbol helper --glob 'internal/**/*.go'")
+	fmt.Fprintln(w, "  codesitter query find_callees --path . --symbol Widget")
+	fmt.Fprintln(w, "  codesitter query get_file_outline --path . --file src/widget.ts")
+	fmt.Fprintln(w, "  codesitter query find_importers --path . --module ./utils")
 	fmt.Fprintln(w, "  codesitter query find_declarations --path . --symbol Widget --json")
-	fmt.Fprintln(w, "  codesitter query find_declarations --path . --symbol Widget --symbol helper --json")
-	fmt.Fprintln(w, "  codesitter query find_references --path . --symbol Widget --json")
-	fmt.Fprintln(w, "  codesitter query find_callers --path . --symbol helper --json")
-	fmt.Fprintln(w, "  codesitter query find_callees --path . --symbol Widget --json")
-	fmt.Fprintln(w, "  codesitter query get_file_outline --path . --file src/widget.ts --json")
-	fmt.Fprintln(w, "  codesitter query find_importers --path . --module ./utils --json")
 }

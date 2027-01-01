@@ -77,23 +77,30 @@ type QueryResponse struct {
 }
 
 type QueryResult struct {
-	SymbolID       string `json:"symbol_id"`
-	Query          string `json:"query,omitempty"`
-	Name           string `json:"name"`
-	Kind           string `json:"kind"`
-	File           string `json:"file"`
-	StartLine      int    `json:"start_line"`
-	EndLine        int    `json:"end_line"`
-	Signature      string `json:"signature,omitempty"`
-	Snippet        string `json:"snippet,omitempty"`
-	Relation       string `json:"relation"`
-	Language       string `json:"language"`
-	Caller         string `json:"caller,omitempty"`
-	Callee         string `json:"callee,omitempty"`
-	CallSiteLine   int    `json:"call_site_line,omitempty"`
-	CallSiteColumn int    `json:"call_site_column,omitempty"`
-	Resolution     string `json:"resolution,omitempty"`
-	Evidence       string `json:"evidence,omitempty"`
+	SymbolID       string        `json:"symbol_id"`
+	Query          string        `json:"query,omitempty"`
+	Name           string        `json:"name"`
+	Kind           string        `json:"kind"`
+	File           string        `json:"file"`
+	StartLine      int           `json:"start_line"`
+	EndLine        int           `json:"end_line"`
+	Signature      string        `json:"signature,omitempty"`
+	Snippet        string        `json:"snippet,omitempty"`
+	Relation       string        `json:"relation"`
+	Language       string        `json:"language"`
+	Caller         string        `json:"caller,omitempty"`
+	Callee         string        `json:"callee,omitempty"`
+	CallSiteLine   int           `json:"call_site_line,omitempty"`
+	CallSiteColumn int           `json:"call_site_column,omitempty"`
+	Resolution     string        `json:"resolution,omitempty"`
+	Evidence       string        `json:"evidence,omitempty"`
+	ContextBefore  []ContextLine `json:"context_before,omitempty"`
+	ContextAfter   []ContextLine `json:"context_after,omitempty"`
+}
+
+type ContextLine struct {
+	Line int    `json:"line"`
+	Text string `json:"text"`
 }
 
 type QueryMeta struct {

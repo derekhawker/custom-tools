@@ -80,6 +80,11 @@ type SymbolRecord struct {
 	Evidence  string
 }
 
+// QueryOptions narrows a query before its result limit is applied.
+type QueryOptions struct {
+	AllowFile func(relPath string) bool
+}
+
 type CallRecord struct {
 	RelPath         string
 	CallerName      string
@@ -778,15 +783,17 @@ VALUES (?, ?, ?, ?, ?, ?, ?, '', '')
 	return nil
 }
 
-func FindDeclarations(db *sql.DB, projectPath, name string, limit int) ([]SymbolRecord, error) {
+func FindDeclarations(db *sql.DB, projectPath, name string, limit int, opts QueryOptions) ([]SymbolRecord, error) {
+	if limit <= 0 {
+		return []SymbolRecord{}, nil
+	}
 	rows, err := db.Query(`
 SELECT f.rel_path, s.name, s.kind, s.start_line, s.end_line, s.signature, f.language
 FROM symbols s
 JOIN files f ON f.id = s.file_id
 WHERE s.root_path=? AND s.name LIKE ? ESCAPE '\'
-ORDER BY CASE WHEN s.name=? THEN 0 ELSE 1 END, s.name, f.rel_path, s.start_line
-LIMIT ?
-`, projectPath, "%"+escapeLike(name)+"%", name, limit)
+ORDER BY CASE WHEN s.name=? THEN 0 WHEN s.name LIKE ? ESCAPE '\' THEN 1 ELSE 2 END, f.rel_path, s.start_line
+`, projectPath, "%"+escapeLike(name)+"%", name, escapeLike(name)+"%")
 	if err != nil {
 		return nil, err
 	}
@@ -798,20 +805,28 @@ LIMIT ?
 		if err := rows.Scan(&r.RelPath, &r.Name, &r.Kind, &r.StartLine, &r.EndLine, &r.Signature, &r.Language); err != nil {
 			return nil, err
 		}
+		if opts.AllowFile != nil && !opts.AllowFile(r.RelPath) {
+			continue
+		}
 		out = append(out, r)
+		if len(out) >= limit {
+			break
+		}
 	}
 	return out, rows.Err()
 }
 
-func FileOutline(db *sql.DB, projectPath, relPath string, limit int) ([]SymbolRecord, error) {
+func FileOutline(db *sql.DB, projectPath, relPath string, limit int, opts QueryOptions) ([]SymbolRecord, error) {
+	if limit <= 0 {
+		return []SymbolRecord{}, nil
+	}
 	rows, err := db.Query(`
 SELECT f.rel_path, s.name, s.kind, s.start_line, s.end_line, s.signature, f.language
 FROM symbols s
 JOIN files f ON f.id = s.file_id
 WHERE s.root_path=? AND f.rel_path=?
 ORDER BY s.start_line
-LIMIT ?
-`, projectPath, relPath, limit)
+`, projectPath, relPath)
 	if err != nil {
 		return nil, err
 	}
@@ -822,7 +837,13 @@ LIMIT ?
 		if err := rows.Scan(&r.RelPath, &r.Name, &r.Kind, &r.StartLine, &r.EndLine, &r.Signature, &r.Language); err != nil {
 			return nil, err
 		}
+		if opts.AllowFile != nil && !opts.AllowFile(r.RelPath) {
+			continue
+		}
 		out = append(out, r)
+		if len(out) >= limit {
+			break
+		}
 	}
 	return out, rows.Err()
 }
@@ -1001,7 +1022,10 @@ ORDER BY f.rel_path, r.call_site_line, r.call_site_column`, projectPath)
 	return calls, rows.Err()
 }
 
-func FindCallers(db *sql.DB, projectPath, symbol string, limit int) ([]CallSiteRecord, error) {
+func FindCallers(db *sql.DB, projectPath, symbol string, limit int, opts QueryOptions) ([]CallSiteRecord, error) {
+	if limit <= 0 {
+		return []CallSiteRecord{}, nil
+	}
 	rows, err := db.Query(`
 SELECT sf.rel_path, sf.language, ss.name, ss.kind, ss.start_line, ss.end_line, r.target_name, r.call_site_line, r.call_site_column, r.resolution, r.snippet
 FROM relations r
@@ -1009,8 +1033,7 @@ JOIN symbols ss ON ss.id = r.from_symbol_id
 JOIN files sf ON sf.id = ss.file_id
 WHERE r.root_path=? AND r.type='calls' AND r.target_name=?
 ORDER BY sf.rel_path, r.call_site_line, r.call_site_column, ss.start_line
-LIMIT ?
-`, projectPath, symbol, limit)
+`, projectPath, symbol)
 	if err != nil {
 		return nil, err
 	}
@@ -1021,12 +1044,21 @@ LIMIT ?
 		if err := rows.Scan(&r.RelPath, &r.Language, &r.CallerName, &r.CallerKind, &r.CallerStartLine, &r.CallerEndLine, &r.CalleeName, &r.CallSiteLine, &r.CallSiteColumn, &r.Resolution, &r.Snippet); err != nil {
 			return nil, err
 		}
+		if opts.AllowFile != nil && !opts.AllowFile(r.RelPath) {
+			continue
+		}
 		res = append(res, r)
+		if len(res) >= limit {
+			break
+		}
 	}
 	return res, rows.Err()
 }
 
-func FindCallees(db *sql.DB, projectPath, symbol string, limit int) ([]CallSiteRecord, error) {
+func FindCallees(db *sql.DB, projectPath, symbol string, limit int, opts QueryOptions) ([]CallSiteRecord, error) {
+	if limit <= 0 {
+		return []CallSiteRecord{}, nil
+	}
 	rows, err := db.Query(`
 SELECT tf.rel_path, tf.language, ss.name, ss.kind, ss.start_line, ss.end_line, r.target_name, r.call_site_line, r.call_site_column, r.resolution, r.snippet
 FROM relations r
@@ -1034,8 +1066,7 @@ JOIN symbols ss ON ss.id = r.from_symbol_id
 JOIN files tf ON tf.id = ss.file_id
 WHERE r.root_path=? AND r.type='calls' AND ss.name=?
 ORDER BY tf.rel_path, r.call_site_line, r.call_site_column, ss.start_line
-LIMIT ?
-`, projectPath, symbol, limit)
+`, projectPath, symbol)
 	if err != nil {
 		return nil, err
 	}
@@ -1046,12 +1077,18 @@ LIMIT ?
 		if err := rows.Scan(&r.RelPath, &r.Language, &r.CallerName, &r.CallerKind, &r.CallerStartLine, &r.CallerEndLine, &r.CalleeName, &r.CallSiteLine, &r.CallSiteColumn, &r.Resolution, &r.Snippet); err != nil {
 			return nil, err
 		}
+		if opts.AllowFile != nil && !opts.AllowFile(r.RelPath) {
+			continue
+		}
 		res = append(res, r)
+		if len(res) >= limit {
+			break
+		}
 	}
 	return res, rows.Err()
 }
 
-func FindImporters(db *sql.DB, projectPath, module string, limit int) ([]SymbolRecord, error) {
+func FindImporters(db *sql.DB, projectPath, module string, limit int, opts QueryOptions) ([]SymbolRecord, error) {
 	if module == "" || limit <= 0 {
 		return []SymbolRecord{}, nil
 	}
@@ -1061,6 +1098,9 @@ func FindImporters(db *sql.DB, projectPath, module string, limit int) ([]SymbolR
 	}
 	out := []SymbolRecord{}
 	for _, f := range files {
+		if opts.AllowFile != nil && !opts.AllowFile(f.RelPath) {
+			continue
+		}
 		b, err := GetIndexedSource(db, projectPath, f.RelPath)
 		if err != nil {
 			return nil, err
@@ -1208,8 +1248,8 @@ func importPathMatches(path, requested string) bool {
 	return re.MatchString(path)
 }
 
-func FindReferences(db *sql.DB, projectPath, symbol string, limit int) ([]SymbolRecord, error) {
-	if symbol == "" {
+func FindReferences(db *sql.DB, projectPath, symbol string, limit int, opts QueryOptions) ([]SymbolRecord, error) {
+	if symbol == "" || limit <= 0 {
 		return []SymbolRecord{}, nil
 	}
 	declarationRows, err := db.Query(`SELECT f.rel_path, s.start_line FROM symbols s JOIN files f ON f.id=s.file_id WHERE s.root_path=? AND s.name=?`, projectPath, symbol)
@@ -1238,27 +1278,93 @@ func FindReferences(db *sql.DB, projectPath, symbol string, limit int) ([]Symbol
 	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(symbol) + `\b`)
 	out := []SymbolRecord{}
 	for _, f := range files {
+		if opts.AllowFile != nil && !opts.AllowFile(f.RelPath) {
+			continue
+		}
 		b, err := GetIndexedSource(db, projectPath, f.RelPath)
 		if err != nil {
 			return nil, err
 		}
-		lines := strings.Split(string(b), "\n")
-		for i, line := range lines {
-			if re.MatchString(line) {
-				kind := "text_match"
-				evidence := "line text match; may include comments or strings"
-				if _, isDeclaration := declarations[fmt.Sprintf("%s:%d", f.RelPath, i+1)]; isDeclaration {
-					kind = "declaration_match"
-					evidence = "line text match at indexed declaration location"
+		type candidate struct {
+			lineIndex int
+			text      string
+			matches   [][]int
+			offset    int
+		}
+		candidates := []candidate{}
+		offset := 0
+		for i, line := range strings.Split(string(b), "\n") {
+			if matches := re.FindAllStringIndex(line, -1); len(matches) > 0 {
+				if _, isDeclaration := declarations[fmt.Sprintf("%s:%d", f.RelPath, i+1)]; !isDeclaration {
+					candidates = append(candidates, candidate{lineIndex: i, text: line, matches: matches, offset: offset})
 				}
-				out = append(out, SymbolRecord{RelPath: f.RelPath, Name: symbol, Kind: kind, StartLine: i + 1, EndLine: i + 1, Signature: boundedText(line), Language: f.Language, Evidence: evidence})
-				if len(out) >= limit {
-					return out, nil
+			}
+			offset += len(line) + 1
+		}
+		if len(candidates) == 0 {
+			continue
+		}
+		comments := commentRanges(b, f.Language)
+		for _, cand := range candidates {
+			hasCodeMatch := len(comments) == 0
+			if !hasCodeMatch {
+				for _, match := range cand.matches {
+					if !inAnyRange(cand.offset+match[0], cand.offset+match[1], comments) {
+						hasCodeMatch = true
+						break
+					}
 				}
+			}
+			if !hasCodeMatch {
+				continue
+			}
+			out = append(out, SymbolRecord{RelPath: f.RelPath, Name: symbol, Kind: "text_match", StartLine: cand.lineIndex + 1, EndLine: cand.lineIndex + 1, Signature: boundedText(cand.text), Language: f.Language, Evidence: "line text match; comments and declarations are skipped"})
+			if len(out) >= limit {
+				return out, nil
 			}
 		}
 	}
 	return out, nil
+}
+
+func commentRanges(source []byte, lang string) [][2]int {
+	language, ok := importerLanguage(lang)
+	if !ok {
+		return nil
+	}
+	parser := sitter.NewParser()
+	defer parser.Close()
+	parser.SetLanguage(language)
+	tree, err := parser.ParseCtx(context.Background(), nil, source)
+	if err != nil {
+		return nil
+	}
+	defer tree.Close()
+	ranges := [][2]int{}
+	var walk func(*sitter.Node)
+	walk = func(node *sitter.Node) {
+		if node == nil {
+			return
+		}
+		if strings.Contains(node.Type(), "comment") {
+			ranges = append(ranges, [2]int{int(node.StartByte()), int(node.EndByte())})
+			return
+		}
+		for i := 0; i < int(node.NamedChildCount()); i++ {
+			walk(node.NamedChild(i))
+		}
+	}
+	walk(tree.RootNode())
+	return ranges
+}
+
+func inAnyRange(start, end int, ranges [][2]int) bool {
+	for _, r := range ranges {
+		if start >= r[0] && end <= r[1] {
+			return true
+		}
+	}
+	return false
 }
 
 func rustUseStatements(source string) []rustUseStatement {

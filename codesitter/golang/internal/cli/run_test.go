@@ -183,7 +183,7 @@ func TestQueryReportsHasMoreAndPlainOutputShowsResults(t *testing.T) {
 	if code := Run([]string{"query", "find_declarations", "--path", root, "--symbol", "alpha"}, &out, &errOut); code != ExitOK {
 		t.Fatalf("plain query got %d; stderr=%s", code, errOut.String())
 	}
-	if !strings.Contains(out.String(), "a.ts:1: alpha") || strings.Contains(out.String(), "Query complete.") {
+	if !strings.Contains(out.String(), "a.ts:1: function alpha()") || strings.Contains(out.String(), "Query complete.") {
 		t.Fatalf("plain query should show located results, got %q", out.String())
 	}
 }
@@ -486,8 +486,8 @@ pub fn caller() {
 	if got := query("find_declarations", "--symbol", "target"); len(got.Results) != 1 || got.Results[0].Language != "rust" {
 		t.Fatalf("Rust declarations failed: %#v", got.Results)
 	}
-	if got := query("find_references", "--symbol", "target"); len(got.Results) < 2 || got.Results[0].Evidence == "" {
-		t.Fatalf("Rust text references should be labeled: %#v", got.Results)
+	if got := query("find_references", "--symbol", "target"); len(got.Results) != 1 || got.Results[0].StartLine != 6 || got.Results[0].Evidence == "" {
+		t.Fatalf("Rust text references should skip the declaration and label the call: %#v", got.Results)
 	}
 	if got := query("find_callers", "--symbol", "target"); len(got.Results) != 1 || got.Results[0].CallSiteLine != 6 {
 		t.Fatalf("Rust callers should include call-site evidence: %#v", got.Results)
@@ -506,7 +506,7 @@ pub fn caller() {
 func TestTextQueriesUseIndexedSourceSnapshot(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "snapshot.ts")
-	original := "import { oldModule } from \"./oldModule\";\nfunction originalName() {}\n"
+	original := "import { oldModule } from \"./oldModule\";\nfunction originalName() {}\noriginalName();\n"
 	if err := os.WriteFile(path, []byte(original), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -541,7 +541,7 @@ func TestTextQueriesUseIndexedSourceSnapshot(t *testing.T) {
 	if currentImporters := query("find_importers", "--module", "./newModule"); len(currentImporters.Results) != 0 {
 		t.Fatalf("unindexed filesystem changes must not leak into query results: %#v", currentImporters.Results)
 	}
-	if references := query("find_references", "--symbol", "originalName"); len(references.Results) != 1 {
+	if references := query("find_references", "--symbol", "originalName"); len(references.Results) != 1 || references.Results[0].StartLine != 3 {
 		t.Fatalf("reference query should reflect indexed source snapshot: %#v", references.Results)
 	}
 	if references := query("find_references", "--symbol", "changedName"); len(references.Results) != 0 {
@@ -607,12 +607,15 @@ func TestInvalidIntent(t *testing.T) {
 	root := t.TempDir()
 	intents := []string{"find_declarations", "find_references", "find_callers", "find_callees", "get_file_outline", "find_importers"}
 	examples := []string{
+		"codesitter query find_declarations --path . --symbol Widget",
+		"codesitter query find_declarations --path . --symbol Widget --symbol helper",
+		"codesitter query find_references --path . --symbol Widget --context 2",
+		"codesitter query find_references --path . --symbol Widget --exclude-tests",
+		"codesitter query find_callers --path . --symbol helper --glob 'internal/**/*.go'",
+		"codesitter query find_callees --path . --symbol Widget",
+		"codesitter query get_file_outline --path . --file src/widget.ts",
+		"codesitter query find_importers --path . --module ./utils",
 		"codesitter query find_declarations --path . --symbol Widget --json",
-		"codesitter query find_references --path . --symbol Widget --json",
-		"codesitter query find_callers --path . --symbol helper --json",
-		"codesitter query find_callees --path . --symbol Widget --json",
-		"codesitter query get_file_outline --path . --file src/widget.ts --json",
-		"codesitter query find_importers --path . --module ./utils --json",
 	}
 	for _, intent := range []string{"bad_intent", "--symbol"} {
 		var out bytes.Buffer
@@ -641,12 +644,15 @@ func TestInvalidIntent(t *testing.T) {
 func TestQueryHelpSucceedsAndListsIntentsAndExamples(t *testing.T) {
 	intents := []string{"find_declarations", "find_references", "find_callers", "find_callees", "get_file_outline", "find_importers"}
 	examples := []string{
+		"codesitter query find_declarations --path . --symbol Widget",
+		"codesitter query find_declarations --path . --symbol Widget --symbol helper",
+		"codesitter query find_references --path . --symbol Widget --context 2",
+		"codesitter query find_references --path . --symbol Widget --exclude-tests",
+		"codesitter query find_callers --path . --symbol helper --glob 'internal/**/*.go'",
+		"codesitter query find_callees --path . --symbol Widget",
+		"codesitter query get_file_outline --path . --file src/widget.ts",
+		"codesitter query find_importers --path . --module ./utils",
 		"codesitter query find_declarations --path . --symbol Widget --json",
-		"codesitter query find_references --path . --symbol Widget --json",
-		"codesitter query find_callers --path . --symbol helper --json",
-		"codesitter query find_callees --path . --symbol Widget --json",
-		"codesitter query get_file_outline --path . --file src/widget.ts --json",
-		"codesitter query find_importers --path . --module ./utils --json",
 	}
 	for _, args := range [][]string{{"query", "--help"}, {"query", "-h"}, {"query", "find_declarations", "--help"}} {
 		var out, errOut bytes.Buffer
@@ -989,8 +995,8 @@ func TestStatusReportsMissingLanguagesAndActionableRecovery(t *testing.T) {
 		t.Fatalf("expected Go declaration after recovery, got %#v", declarations.Results)
 	}
 	references := query("find_references")
-	if len(references.Results) < 2 {
-		t.Fatalf("expected Go references after recovery, got %#v", references.Results)
+	if len(references.Results) != 1 || references.Results[0].StartLine != 6 {
+		t.Fatalf("expected Go call reference after recovery, got %#v", references.Results)
 	}
 
 	out.Reset()
