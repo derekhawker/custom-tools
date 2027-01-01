@@ -24,7 +24,7 @@ const intents = [
 ] as const
 
 export default tool({
-  description: "Preferred code-structure navigation tool: use CodeSitter for declarations, references, callers/callees, importers, and file outlines. Check status first and reuse the project index; only index when the index is missing or status reports missing languages/incomplete coverage. Use grep instead for literal text, UI labels, colors, CSS/style tokens, docs/configuration, external dependency source, git history, and command-output filtering.",
+  description: "Preferred code-structure navigation tool: use CodeSitter for declarations, references, callers/callees, importers, and file outlines. Check status first and reuse the project index; only index when the index is missing or status reports missing languages/incomplete coverage. Queries return compact file:line:snippet text by default; set json for JSON, and use context, excludeTests, or globs to focus results. Use grep instead for literal text, UI labels, colors, CSS/style tokens, docs/configuration, external dependency source, git history, and command-output filtering.",
   args: {
     action: tool.schema.enum(["status", "index", "query"]).describe("codesitter command to run"),
     path: tool.schema.string().optional().describe("Project path. Defaults to the current opencode worktree or directory."),
@@ -39,6 +39,10 @@ export default tool({
     module: tool.schema.string().optional().describe("Flag --module <name> placed after the intent; used by find_importers."),
     modules: tool.schema.string().array().optional().describe("Additional --module operands for one batched find_importers command."),
     limit: tool.schema.number().int().min(1).max(200).optional().describe("Maximum results per query (default 20, maximum 200)"),
+    context: tool.schema.number().int().min(0).max(20).optional().describe("Query action: include N surrounding source lines per result (0-20)."),
+    excludeTests: tool.schema.boolean().optional().describe("Query action: exclude test files from results."),
+    globs: tool.schema.string().array().optional().describe("Query action: filter result files by glob; repeatable; leading ! excludes; matches basename or relative path."),
+    json: tool.schema.boolean().optional().describe("Query action: return full JSON instead of compact text. Default false; status and index return JSON."),
   },
   async execute(args, context) {
     const projectPath = args.path || context.worktree || context.directory
@@ -50,7 +54,8 @@ export default tool({
       command.push(args.intent)
     }
 
-    command.push("--path", projectPath, "--json")
+    command.push("--path", projectPath)
+    if (args.action !== "query" || args.json) command.push("--json")
 
     if (args.action === "index") {
       if (args.force) command.push("--force")
@@ -69,6 +74,9 @@ export default tool({
       if (args.module) command.push("--module", args.module)
       for (const module of args.modules ?? []) command.push("--module", module)
       if (args.limit) command.push("--limit", String(args.limit))
+      if (args.context !== undefined) command.push("--context", String(args.context))
+      if (args.excludeTests) command.push("--exclude-tests")
+      for (const glob of args.globs ?? []) command.push("--glob", glob)
     }
 
     const codesitterBin = `${import.meta.dir}/golang/codesitter`

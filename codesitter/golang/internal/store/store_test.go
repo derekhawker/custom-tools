@@ -319,11 +319,11 @@ func TestReplaceSymbolsForFilesReplacesExistingFileSymbols(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	before, err := FindDeclarations(db, root, "before", 10)
+	before, err := FindDeclarations(db, root, "before", 10, QueryOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	after, err := FindDeclarations(db, root, "after", 10)
+	after, err := FindDeclarations(db, root, "after", 10, QueryOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

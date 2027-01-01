@@ -10,7 +10,7 @@
 - Persistent SQLite index and indexed source snapshots under `.codesitter/index.db`.
 - Tree-sitter symbol extraction for supported languages.
 - Query intents for declarations, references, callers, callees, file outlines, and importers.
-- Compact JSON and plain output designed for LLM/tool integration, with bounded snippets and completeness metadata.
+- Compact `file:line:snippet` query text by default, with JSON behind `--json`, bounded snippets, and completeness metadata.
 - Query results default to 20 and are capped at 200 per request; `has_more` indicates whether additional matches exist.
 
 ## Supported languages
@@ -93,21 +93,44 @@ Run queries:
 
 The intent is the first argument after `query`; operand flags (`--symbol`,
 `--file`, `--module`) follow the intent. `--help` shows the valid intents and
-examples. Repeat the operand flag to batch multiple queries into one command:
-results include a `query` field and `meta.queries` reports per-operand counts
-and `has_more`; `--limit` applies to each operand.
+examples. Repeat the operand flag to batch multiple queries into one command.
+Queries return compact text by default: a header reports the intent, operand,
+count, and kinds once, then each result is one `file:line: snippet` line
+(grouped by file), with warnings printed once at the bottom. Add `--json` for
+scripting; JSON results include a `query` field, `meta.queries` per-operand
+counts and `has_more`, and structured context when `--context` is used.
+`--limit` applies to each operand after filters.
 
 ```bash
 ./codesitter query --help
-./codesitter query find_declarations --path ~/programs/javascript/homepage --symbol renderPage --limit 20 --json
-./codesitter query find_declarations --path ~/programs/javascript/homepage --symbol renderPage --symbol loadData --json
-./codesitter query find_references --path ~/programs/javascript/homepage --symbol renderPage --json
-./codesitter query find_references --path ~/programs/javascript/homepage --symbol renderPage --symbol loadData --json
-./codesitter query find_callers --path ~/programs/javascript/homepage --symbol helper --json
-./codesitter query find_callees --path ~/programs/javascript/homepage --symbol renderPage --json
-./codesitter query get_file_outline --path ~/programs/javascript/homepage --file src/pages/home.ts --json
-./codesitter query find_importers --path ~/programs/javascript/homepage --module ./utils --json
+./codesitter query find_declarations --path ~/programs/javascript/homepage --symbol renderPage --limit 20
+./codesitter query find_declarations --path ~/programs/javascript/homepage --symbol renderPage --symbol loadData
+./codesitter query find_references --path ~/programs/javascript/homepage --symbol renderPage --context 2
+./codesitter query find_references --path ~/programs/javascript/homepage --symbol renderPage --exclude-tests --glob 'src/**/*.ts'
+./codesitter query find_callers --path ~/programs/javascript/homepage --symbol helper
+./codesitter query find_callees --path ~/programs/javascript/homepage --symbol renderPage
+./codesitter query get_file_outline --path ~/programs/javascript/homepage --file src/pages/home.ts
+./codesitter query find_importers --path ~/programs/javascript/homepage --module ./utils
+./codesitter query find_declarations --path ~/programs/javascript/homepage --symbol renderPage --json
 ```
+
+Query flags:
+
+- `--context <n>` includes `n` (0-20) source lines from the indexed snapshot
+  around each result, rendered rg-style as `file-line- text`; JSON carries
+  `context_before` and `context_after`.
+- `--exclude-tests` skips common test paths (`*_test.go`, `*.test.*`,
+  `*.spec.*`, `*Test.java`, `*Tests.java`, `*IT.java`, and
+  `test`/`tests`/`__tests__`/`spec`/`specs` directories).
+- `--glob <pattern>` filters result files and is repeatable. Patterns without
+  `/` match basenames (`*.go`), patterns with `/` match relative paths, `**`
+  spans path segments, and a leading `!` excludes. Filters apply before
+  `--limit`.
+- `--json` returns the full structured response instead of compact text.
+
+Declaration results rank exact names first, then prefix matches, then
+substring matches; within each tier results are ordered by file and line.
+`find_references` skips declaration start lines and matches inside comments.
 
 ## Exit codes
 
@@ -131,5 +154,5 @@ and `has_more`; `--limit` applies to each operand.
 ## Notes
 
 - Symbol and call-site extraction uses Tree-sitter. Call targets use same-name matching and are labeled heuristic, ambiguous, or unresolved.
-- Reference and most importer results are line-text matches and can include comments, strings, or declarations. Rust `use` statements are reported as syntax-like text matches; Cargo/type resolution is not performed.
+- Reference and most importer results are line-text matches. References skip declaration lines and comment-only matches, but can still match strings or miss syntax-spanning references. Rust `use` statements are reported as syntax-like text matches; Cargo/type resolution is not performed.
 - Queries use the stored snapshot rather than walking the project on every request. After targeted updates, they warn that only reported paths were checked. Use `status` for a filesystem freshness check.
